@@ -1,0 +1,7 @@
+Gateway {{ .Release.Namespace }}/{{ .Values.name }} (class {{ .Values.gatewayClassName }}).
+Listener section names for parentRefs:
+{{- $hosts := include "potj-gateway.hosts" . | fromJson }}
+{{- range $key := keys $hosts | sortAlpha }}
+  https-{{ $key }}  {{ get $hosts $key }}
+{{- end }}
+Check: kubectl -n {{ .Release.Namespace }} get gateway {{ .Values.name }} -o wide

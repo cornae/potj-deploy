@@ -1,0 +1,17 @@
+# Our layer over the vendored upstream manifests (manifests/, untouched).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - manifests
+
+patches:
+  # Upstream 26.8.2 leaves this binding's subject in namespace "keycloak";
+  # the operator runs in keycloak-operator.
+  - target:
+      kind: ClusterRoleBinding
+      name: keycloak-operator-clusterrole-binding
+    patch: |-
+      - op: replace
+        path: /subjects/0/namespace
+        value: keycloak-operator

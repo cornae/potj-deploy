@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Static checks, the same as CI (.github/workflows/lint.yaml):
+#   helm lint --strict, helm template, kubeconform (with CRD schemas),
+#   ShellCheck, markdownlint-cli2 (when installed or npx is available).
+#
+# Usage: scripts/lint.sh
+#   env: KUBERNETES_VERSION (1.34.0, kubeconform schemas), SKIP_MARKDOWN
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "${root}"
+k8s_version="${KUBERNETES_VERSION:-1.34.0}"
+out="$(mktemp -d)"
+trap 'rm -rf "${out}"' EXIT
+
+step() { printf '\n==> %s\n' "$*"; }
+
+# name chart values...
+renders=(
+  "local-gateway charts/potj-gateway environments/local/gateway.yaml"
+  "local-idm charts/potj-idm environments/local/idm.yaml environments/local/municipalities.yaml"
+  "local-app charts/prompts-on-the-job environments/local/app.yaml environments/local/municipalities.yaml"
+  "prod-gateway charts/potj-gateway environments/production/gateway.example.yaml"
+  "prod-idm charts/potj-idm environments/production/idm.example.yaml environments/production/municipalities.example.yaml"
+  "prod-app charts/prompts-on-the-job environments/production/app.example.yaml environments/production/municipalities.example.yaml"
+)
+
+step "helm lint --strict / helm template"
+for entry in "${renders[@]}"; do
+  read -r -a parts <<<"${entry}"
+  name="${parts[0]}"
+  chart="${parts[1]}"
+  args=()
+  for f in "${parts[@]:2}"; do args+=(--values "${f}"); done
+  echo "-- ${name}"
+  helm lint --strict "${chart}" "${args[@]}" --namespace potj >/dev/null
+  helm template "potj-${name}" "${chart}" "${args[@]}" --namespace potj > "${out}/${name}.yaml"
+done
+
+step "values.schema.json rejects what it must"
+expect_fail() {
+  local what="$1"; shift
+  if helm template x "$@" >/dev/null 2>&1; then
+    echo "schema/template accepted: ${what}" >&2
+    exit 1
+  fi
+  echo "-- rejects ${what}"
+}
+expect_fail "production app without KIK_OS_SECRET_KEY" charts/prompts-on-the-job --set domain=example.org
+expect_fail "external mode without replicaHost" charts/prompts-on-the-job \
+  -f environments/production/app.example.yaml --set postgresql.external.replicaHost=
+expect_fail "an invalid municipality slug" charts/prompts-on-the-job \
+  -f environments/local/app.yaml --set 'municipalities[0].slug=Bad_Slug' --set 'municipalities[0].name=x'
+expect_fail "gateway without a GatewayClass" charts/potj-gateway --set domain=example.org
+
+step "kubeconform (Kubernetes ${k8s_version})"
+schemas="${out}/schemas"
+mkdir -p "${schemas}"
+# Keycloak: schema from the vendored (pinned) CRD when PyYAML is available;
+# otherwise the datreeio CRDs-catalog below.
+if python3 -c 'import yaml' 2>/dev/null; then
+  python3 - "${schemas}" platform/keycloak-operator/manifests/*-v1.yml <<'PY'
+import json, sys, yaml
+out = sys.argv[1]
+for path in sys.argv[2:]:
+    crd = yaml.safe_load(open(path))
+    kind = crd["spec"]["names"]["kind"].lower()
+    for v in crd["spec"]["versions"]:
+        schema = v["schema"]["openAPIV3Schema"]
+        json.dump(schema, open(f"{out}/{kind}_{v['name']}.json", "w"))
+PY
+else
+  echo "PyYAML missing: Keycloak CRs checked against the CRDs-catalog schema"
+fi
+kubeconform -strict -summary \
+  -kubernetes-version "${k8s_version}" \
+  -schema-location default \
+  -schema-location "${schemas}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
+  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+  "${out}"/*.yaml
+
+step "shellcheck"
+shellcheck scripts/*.sh platform/*/install.sh
+
+if [ -z "${SKIP_MARKDOWN:-}" ]; then
+  step "markdownlint"
+  if command -v markdownlint-cli2 >/dev/null 2>&1; then
+    markdownlint-cli2 "**/*.md"
+  elif command -v npx >/dev/null 2>&1; then
+    npx --yes markdownlint-cli2@0.24.1 "**/*.md"
+  else
+    echo "markdownlint-cli2 not found; skipped"
+  fi
+fi
+
+echo
+echo "All checks passed"

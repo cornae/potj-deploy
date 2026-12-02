@@ -1,0 +1,224 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $fullname := include "potj.fullname" . }}
+{{- $np := .Values.networkPolicy }}
+{{- $sel := include "potj.selectorLabels" . }}
+# Default deny (ingress and egress) for this release's own pods. The CNPG
+# pods are handled below (ingress only: they must reach the API server).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-default-deny
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- $sel | nindent 6 }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values: [web, assets, mcp, valkey, db-init, setup, test]
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        {{- toYaml $np.egress.dns | nindent 8 }}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-web
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "web") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "potj.componentSelector" (dict "ctx" . "component" "web") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        {{- toYaml $np.gatewayPeers | nindent 8 }}
+        {{- include "potj.np.peer" (dict "ctx" . "component" "test") | nindent 8 }}
+      ports:
+        - port: 8000
+          protocol: TCP
+  egress:
+    - to:
+        {{- include "potj.np.peer" (dict "ctx" . "component" "valkey") | nindent 8 }}
+      ports:
+        - port: 6379
+          protocol: TCP
+    {{- include "potj.np.db" . | nindent 4 }}
+    {{- include "potj.np.outside" . | nindent 4 }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-assets
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "assets") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "potj.componentSelector" (dict "ctx" . "component" "assets") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        {{- toYaml $np.gatewayPeers | nindent 8 }}
+        {{- include "potj.np.peer" (dict "ctx" . "component" "test") | nindent 8 }}
+      ports:
+        - port: 8080
+          protocol: TCP
+{{- if .Values.mcp.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-mcp
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "mcp") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "potj.componentSelector" (dict "ctx" . "component" "mcp") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        {{- toYaml $np.gatewayPeers | nindent 8 }}
+        {{- include "potj.np.peer" (dict "ctx" . "component" "test") | nindent 8 }}
+      ports:
+        - port: 8000
+          protocol: TCP
+  egress:
+    {{- include "potj.np.db" . | nindent 4 }}
+    {{- include "potj.np.outside" . | nindent 4 }}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-valkey
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "valkey") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "potj.componentSelector" (dict "ctx" . "component" "valkey") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        {{- include "potj.np.peer" (dict "ctx" . "component" "web") | nindent 8 }}
+        {{- include "potj.np.peer" (dict "ctx" . "component" "setup") | nindent 8 }}
+      ports:
+        - port: 6379
+          protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-jobs
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- $sel | nindent 6 }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values: [db-init, setup]
+  policyTypes: [Egress]
+  egress:
+    {{- include "potj.np.db" . | nindent 4 }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-setup
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "setup") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "potj.componentSelector" (dict "ctx" . "component" "setup") | nindent 6 }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        {{- include "potj.np.peer" (dict "ctx" . "component" "valkey") | nindent 8 }}
+      ports:
+        - port: 6379
+          protocol: TCP
+    {{- include "potj.np.outside" . | nindent 4 }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-test
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "test") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "potj.componentSelector" (dict "ctx" . "component" "test") | nindent 6 }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        {{- include "potj.np.peer" (dict "ctx" . "component" "web") | nindent 8 }}
+        {{- include "potj.np.peer" (dict "ctx" . "component" "mcp") | nindent 8 }}
+      ports:
+        - port: 8000
+          protocol: TCP
+    - to:
+        {{- include "potj.np.peer" (dict "ctx" . "component" "assets") | nindent 8 }}
+      ports:
+        - port: 8080
+          protocol: TCP
+{{- if eq .Values.postgresql.mode "cnpg" }}
+---
+# Database pods: only this release's clients, the other instances of the
+# cluster and the CNPG operator. Egress stays open (API server, backups).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-db
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "database") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: {{ include "potj.dbCluster" . }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- $sel | nindent 14 }}
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values: [web, mcp, db-init, setup]
+      ports:
+        - port: 5432
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: {{ include "potj.dbCluster" . }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $np.cnpgOperatorNamespace }}
+{{- end }}
+{{- end }}

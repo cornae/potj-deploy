@@ -1,0 +1,123 @@
+name: End-to-end
+
+# Creates the haven-container k3d cluster, builds the three images from the
+# sibling repositories, deploys potj-gateway, potj-idm and the app with
+# scripts/dev-up.sh and runs helm test + scripts/e2e.sh.
+#
+# Private repositories: prompts-on-the-job builds from sibling checkouts of
+# kik-os, kik-prompts, kik-oidc and patterns (cornae/* and simplonbv/*),
+# and gomcp is simplonbv/potj-mcp. The default GITHUB_TOKEN cannot read
+# other private repositories, so this workflow needs a secret
+# POTJ_CHECKOUT_TOKEN: a fine-grained token (or GitHub App token) with
+# "Contents: read" on all of them. Repository names can be overridden with
+# repository variables (see env below).
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly, against the latest pinned images and operator versions.
+    - cron: "41 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HAVEN_REPO: ${{ vars.HAVEN_REPO || 'simplonbv/haven-container' }}
+  POTJ_REPO: ${{ vars.POTJ_REPO || 'simplonbv/prompts-on-the-job' }}
+  GOMCP_REPO: ${{ vars.GOMCP_REPO || 'simplonbv/potj-mcp' }}
+  KIK_OS_REPO: ${{ vars.KIK_OS_REPO || 'cornae/kik-os' }}
+  KIK_PROMPTS_REPO: ${{ vars.KIK_PROMPTS_REPO || 'cornae/kik-prompts' }}
+  KIK_OIDC_REPO: ${{ vars.KIK_OIDC_REPO || 'simplonbv/kik-oidc' }}
+  PATTERNS_REPO: ${{ vars.PATTERNS_REPO || 'cornae/patterns' }}
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      # Sibling layout as on a developer machine: build-images.sh uses
+      # ../prompts-on-the-job and ../gomcp.
+      - uses: actions/checkout@v7.0.1
+        with:
+          path: potj-deploy
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.HAVEN_REPO }}
+          path: haven-container
+          token: ${{ secrets.POTJ_CHECKOUT_TOKEN }}
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.POTJ_REPO }}
+          path: prompts-on-the-job
+          token: ${{ secrets.POTJ_CHECKOUT_TOKEN }}
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.GOMCP_REPO }}
+          path: gomcp
+          token: ${{ secrets.POTJ_CHECKOUT_TOKEN }}
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.KIK_OS_REPO }}
+          path: kik-os
+          token: ${{ secrets.POTJ_CHECKOUT_TOKEN }}
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.KIK_PROMPTS_REPO }}
+          path: kik-prompts
+          token: ${{ secrets.POTJ_CHECKOUT_TOKEN }}
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.KIK_OIDC_REPO }}
+          path: kik-oidc
+          token: ${{ secrets.POTJ_CHECKOUT_TOKEN }}
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.PATTERNS_REPO }}
+          path: patterns
+          token: ${{ secrets.POTJ_CHECKOUT_TOKEN }}
+
+      - uses: azure/setup-helm@v5.1.0
+
+      - name: Install k3d
+        run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew install k3d
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+
+      - name: Create the haven-container cluster
+        run: ./haven-container/scripts/cluster-up.sh
+
+      - name: Deploy (operators, gateway, idm, app)
+        run: ./potj-deploy/scripts/dev-up.sh
+
+      - name: helm test
+        run: helm test potj --namespace potj --timeout 5m
+
+      - name: End-to-end checks
+        run: ./potj-deploy/scripts/e2e.sh
+
+      - name: Collect diagnostics
+        if: failure()
+        run: |
+          mkdir -p results
+          kubectl get pods -A -o wide > results/pods.txt 2>&1 || true
+          kubectl get events -A --sort-by=.lastTimestamp > results/events.txt 2>&1 || true
+          kubectl -n potj describe pods > results/describe-potj.txt 2>&1 || true
+          kubectl -n potj get gateway,httproute,keycloak,clusters.postgresql.cnpg.io -o yaml > results/resources.yaml 2>&1 || true
+          for job in potj-db-init potj-setup potj-idm-config; do
+            kubectl -n potj logs "job/$job" --all-containers > "results/$job.log" 2>&1 || true
+          done
+          for deploy in potj-web potj-mcp; do
+            kubectl -n potj logs "deployment/$deploy" --all-containers > "results/$deploy.log" 2>&1 || true
+          done
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: failure()
+        with:
+          name: e2e-diagnostics
+          path: results/
+          if-no-files-found: ignore

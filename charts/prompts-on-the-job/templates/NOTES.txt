@@ -1,0 +1,8 @@
+Prompts on the Job: {{ include "potj.wwwUrl" . }}/
+MCP:                {{ include "potj.mcpUrl" . }}mcp
+Issuer:             {{ include "potj.issuer" . }}
+
+Setup log (migrations, hubs):
+  kubectl -n {{ .Release.Namespace }} logs job/{{ include "potj.fullname" . }}-setup
+Health:
+  helm test {{ .Release.Name }} -n {{ .Release.Namespace }}

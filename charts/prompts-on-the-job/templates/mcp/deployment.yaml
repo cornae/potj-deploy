@@ -1,0 +1,109 @@
+{{- if .Values.mcp.enabled }}
+{{- $fullname := include "potj.fullname" . }}
+{{- $m := .Values.mcp }}
+{{- $host := include "potj.dbHostMcp" . }}
+{{- $mcpSecret := include "potj.roleSecret" (dict "ctx" . "role" "mcp") }}
+{{- $dsnQuery := printf "sslmode=%s" (include "potj.sslmode" .) }}
+{{- with include "potj.dbCaFile" . }}
+{{- $dsnQuery = printf "%s&sslrootcert=%s" $dsnQuery . }}
+{{- end }}
+{{- /* wait-migrations in the mcp pod: potj_mcp on the MCP target, so it
+also waits until the replica has the migrations. No real web secrets. */}}
+{{- $waitEnv := printf "%s\n- name: KIK_SECRET_KEY\n  value: wait-migrations-only" (include "potj.serverBaseEnv" .) }}
+# gomcp (plan §4.4). Read-only potj_mcp role on the replica (or primary).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-mcp
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "mcp") | nindent 4 }}
+spec:
+  {{- if not $m.autoscaling.enabled }}
+  # Sessions live in memory: keep 1 replica (see values.yaml).
+  replicas: {{ $m.replicas }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "potj.componentSelector" (dict "ctx" . "component" "mcp") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "potj.componentLabels" (dict "ctx" . "component" "mcp") | nindent 8 }}
+    spec:
+      {{- include "potj.podCommon" . | nindent 6 }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      initContainers:
+        {{- include "potj.caInitContainer" . | nindent 8 }}
+        {{- include "potj.waitMigrations" (dict "ctx" . "role" "mcp" "host" $host "env" $waitEnv) | nindent 8 }}
+      containers:
+        - name: mcp
+          image: {{ include "potj.mcpImage" . }}
+          imagePullPolicy: {{ $m.image.pullPolicy }}
+          env:
+            - name: MCP_DB_USER
+              valueFrom:
+                secretKeyRef: {name: {{ $mcpSecret }}, key: username}
+            - name: MCP_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: {{ $mcpSecret }}, key: password}
+            - name: DSN
+              value: {{ printf "postgresql://$(MCP_DB_USER):$(MCP_DB_PASSWORD)@%s:%s/%s?%s" $host (include "potj.dbPort" .) .Values.postgresql.database $dsnQuery | quote }}
+            - name: ISSUER
+              value: {{ include "potj.issuer" . | quote }}
+            - name: AUDIENCE
+              value: {{ $m.audience | quote }}
+            - name: URL
+              value: {{ include "potj.mcpUrl" . | quote }}
+            - name: TRANSPORT
+              value: sse
+            - name: PORT
+              value: "8000"
+            {{- include "potj.caEnv" . | nindent 12 }}
+            {{- with $m.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8000
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: {{ $m.probes.startup.periodSeconds }}
+            failureThreshold: {{ $m.probes.startup.failureThreshold }}
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 20
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 10
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          resources:
+            {{- toYaml $m.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- include "potj.caVolumeMounts" . | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: data-scratch
+          emptyDir: {}
+        {{- include "potj.caVolumes" . | nindent 8 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-mcp
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "mcp") | nindent 4 }}
+spec:
+  selector:
+    {{- include "potj.componentSelector" (dict "ctx" . "component" "mcp") | nindent 4 }}
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+{{- end }}

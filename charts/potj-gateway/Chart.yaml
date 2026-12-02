@@ -1,0 +1,9 @@
+apiVersion: v2
+name: potj-gateway
+description: >-
+  The Gateway API Gateway for one Prompts on the Job installation: HTTPS
+  listeners for www, mcp and auth, and an HTTP listener that only redirects.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.29.0-0"

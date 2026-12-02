@@ -1,0 +1,8 @@
+Keycloak: {{ include "potj-idm.authUrl" . }}
+Issuer:   {{ include "potj-idm.authUrl" . }}/realms/{{ .Values.realm.name }}
+
+Bootstrap admin (master realm; replace with named admins, then delete it):
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "potj-idm.bootstrapAdminSecret" . }} -o jsonpath='{.data.password}' | base64 -d
+
+Realm sync log:
+  kubectl -n {{ .Release.Namespace }} logs job/{{ include "potj-idm.fullname" . }}-config

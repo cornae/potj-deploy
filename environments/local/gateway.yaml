@@ -1,0 +1,14 @@
+# potj-gateway on the haven-container k3d cluster.
+domain: potj.localhost
+gatewayClassName: traefik
+listeners:
+  # Traefik's entrypoint ports (haven-container): web 8000, websecure 8443.
+  httpsPort: 8443
+  http:
+    enabled: true
+    port: 8000
+redirect:
+  # The host reaches Traefik on https://*.localhost:8443.
+  port: 8443
+tls:
+  clusterIssuer: haven-ca

@@ -1,0 +1,17 @@
+# CloudNativePG operator (cluster-wide, one per cluster). Chart and app
+# version are pinned in install.sh.
+crds:
+  create: true
+config:
+  clusterWide: true
+replicaCount: 1
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    memory: 384Mi
+monitoring:
+  podMonitorEnabled: false
+  grafanaDashboard:
+    create: false

@@ -1,0 +1,46 @@
+{{- if .Values.tests.enabled }}
+{{- $fullname := include "potj.fullname" . }}
+# helm test: /healthz of web and assets, /healthz + /readyz of mcp.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ $fullname }}-test-health
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "test") | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  {{- include "potj.podCommon" . | nindent 2 }}
+  restartPolicy: Never
+  securityContext:
+    {{- toYaml .Values.podSecurityContext | nindent 4 }}
+    runAsUser: 65534
+    runAsGroup: 65534
+  containers:
+    - name: health
+      image: {{ include "potj.utilImage" . }}
+      imagePullPolicy: {{ .Values.utilImage.pullPolicy }}
+      command: [sh, -c]
+      args:
+        - |
+          set -eu
+          check() {
+            echo "GET $1"
+            wget -q -O- -T 10 --header "Host: {{ include "potj.wwwHost" . }}" \
+              --header "X-Forwarded-Proto: https" "$1" >/dev/null
+          }
+          check http://{{ $fullname }}-web:8000/healthz
+          {{- if .Values.mcp.enabled }}
+          check http://{{ $fullname }}-mcp:8000/healthz
+          check http://{{ $fullname }}-mcp:8000/readyz
+          {{- end }}
+          check http://{{ $fullname }}-assets:8080/healthz
+          echo ok
+      securityContext:
+        {{- toYaml .Values.containerSecurityContext | nindent 8 }}
+      resources:
+        requests: {cpu: 10m, memory: 16Mi}
+        limits: {memory: 32Mi}
+{{- end }}

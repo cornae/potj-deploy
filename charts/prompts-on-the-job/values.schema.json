@@ -1,0 +1,180 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["domain", "postgresql", "secrets"],
+  "properties": {
+    "domain": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
+    },
+    "externalPort": {"type": ["integer", "null"], "minimum": 1, "maximum": 65535},
+    "image": {
+      "type": "object",
+      "properties": {
+        "tag": {"type": "string"},
+        "pullPolicy": {"enum": ["Always", "IfNotPresent", "Never"]}
+      }
+    },
+    "oidc": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "issuer": {"type": "string"},
+        "clientSecret": {
+          "type": "object",
+          "required": ["secretName", "key"],
+          "properties": {
+            "secretName": {"type": "string", "minLength": 1},
+            "key": {"type": "string", "minLength": 1}
+          }
+        }
+      }
+    },
+    "secrets": {
+      "type": "object",
+      "properties": {
+        "existingSecret": {"type": "string"},
+        "osSecretKey": {"type": "string"},
+        "generateOsSecretKey": {"type": "boolean"}
+      },
+      "if": {
+        "properties": {
+          "existingSecret": {"const": ""},
+          "generateOsSecretKey": {"const": false}
+        }
+      },
+      "then": {
+        "properties": {
+          "osSecretKey": {
+            "type": "string",
+            "minLength": 32,
+            "description": "KIK_OS_SECRET_KEY must be set explicitly (or come from existingSecret); generating it is for local clusters only."
+          }
+        }
+      }
+    },
+    "web": {
+      "type": "object",
+      "properties": {
+        "replicas": {"type": "integer", "minimum": 1},
+        "config": {
+          "type": "object",
+          "additionalProperties": {"type": ["string", "number", "boolean"]}
+        }
+      }
+    },
+    "persistence": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "accessModes": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "mcp": {
+      "type": "object",
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "replicas": {"type": "integer", "minimum": 1},
+        "database": {
+          "type": "object",
+          "required": ["target"],
+          "properties": {"target": {"enum": ["replica", "primary"]}}
+        }
+      }
+    },
+    "postgresql": {
+      "type": "object",
+      "required": ["mode", "database", "roles"],
+      "properties": {
+        "mode": {"enum": ["cnpg", "external"]},
+        "database": {"type": "string", "pattern": "^[a-z_][a-z0-9_]*$"},
+        "roles": {
+          "type": "object",
+          "required": ["admin", "app", "mcp"],
+          "additionalProperties": {"type": "string", "pattern": "^[a-z_][a-z0-9_]*$"}
+        },
+        "cnpg": {
+          "type": "object",
+          "properties": {
+            "instances": {"type": "integer", "minimum": 1},
+            "imageName": {"type": "string", "minLength": 1},
+            "sslmode": {"enum": ["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]}
+          }
+        },
+        "external": {
+          "type": "object",
+          "properties": {
+            "host": {"type": "string"},
+            "replicaHost": {"type": "string"},
+            "port": {"type": "integer"},
+            "sslmode": {"enum": ["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]},
+            "caSecret": {"type": "string"},
+            "adminUserSecret": {"type": "string"},
+            "appUserSecret": {"type": "string"},
+            "mcpUserSecret": {"type": "string"}
+          }
+        }
+      },
+      "if": {"properties": {"mode": {"const": "external"}}},
+      "then": {
+        "properties": {
+          "external": {
+            "required": ["host", "port", "adminUserSecret", "appUserSecret", "mcpUserSecret"],
+            "properties": {
+              "host": {"minLength": 1},
+              "adminUserSecret": {"minLength": 1},
+              "appUserSecret": {"minLength": 1},
+              "mcpUserSecret": {"minLength": 1}
+            }
+          }
+        }
+      }
+    },
+    "municipalities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["slug", "name"],
+        "properties": {
+          "slug": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$", "maxLength": 59},
+          "name": {"type": "string", "minLength": 1},
+          "active": {"type": "boolean"},
+          "emailDomains": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    },
+    "extraCA": {
+      "type": "object",
+      "properties": {
+        "secretName": {"type": "string"},
+        "key": {"type": "string", "minLength": 1}
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "properties": {"enabled": {"type": "boolean"}}
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "postgresql": {"properties": {"mode": {"const": "external"}}},
+          "mcp": {"properties": {"database": {"properties": {"target": {"const": "replica"}}}}}
+        }
+      },
+      "then": {
+        "properties": {
+          "postgresql": {
+            "properties": {
+              "external": {
+                "required": ["replicaHost"],
+                "properties": {"replicaHost": {"minLength": 1}}
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

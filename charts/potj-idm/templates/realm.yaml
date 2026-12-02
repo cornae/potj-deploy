@@ -1,0 +1,236 @@
+{{- /*
+The potj realm as code for keycloak-config-cli (plan §6.1, interfaces.md
+"Identity"). Secrets are not in this ConfigMap: $(env:...) placeholders are
+filled in by keycloak-config-cli from the Job's environment.
+*/ -}}
+{{- $r := .Values.realm }}
+{{- $www := include "potj-idm.wwwUrl" . }}
+{{- $slugs := list }}
+{{- range .Values.municipalities }}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9-]*$" .slug) }}
+{{- fail (printf "municipality slug %q: only a-z, 0-9 and -, starting with a letter or digit" .slug) }}
+{{- end }}
+{{- if has .slug $slugs }}
+{{- fail (printf "municipality slug %q is listed twice" .slug) }}
+{{- end }}
+{{- $slugs = append $slugs .slug }}
+{{- end }}
+{{- $realm := dict
+  "realm" $r.name
+  "enabled" true
+  "displayName" $r.displayName
+  "organizationsEnabled" true
+  "sslRequired" "external"
+  "registrationAllowed" false
+  "loginWithEmailAllowed" true
+  "duplicateEmailsAllowed" false
+  "bruteForceProtected" $r.bruteForceProtected
+  "eventsEnabled" $r.eventsEnabled
+  "adminEventsEnabled" $r.adminEventsEnabled
+  "adminEventsDetailsEnabled" $r.adminEventsEnabled
+  "eventsListeners" (list "jboss-logging")
+  "accessTokenLifespan" (int $r.accessTokenLifespan)
+  "ssoSessionIdleTimeout" (int $r.ssoSessionIdleTimeout)
+  "ssoSessionMaxLifespan" (int $r.ssoSessionMaxLifespan)
+}}
+{{- /* Every new client (including DCR clients) gets the organization claim;
+prompt:read can be requested. */}}
+{{- $_ := set $realm "defaultDefaultClientScopes" (list "role_list" "profile" "email" "roles" "web-origins" "acr" "basic" "organization") }}
+{{- $_ := set $realm "defaultOptionalClientScopes" (list "offline_access" "address" "phone" "microprofile-jwt" $r.mcp.scope) }}
+
+{{- /* Client scopes */}}
+{{- $orgScope := dict
+  "name" "organization"
+  "description" "Organization membership (the municipality's hub slug)"
+  "protocol" "openid-connect"
+  "attributes" (dict "include.in.token.scope" "true" "display.on.consent.screen" "true" "consent.screen.text" "${organizationScopeConsentText}")
+  "protocolMappers" (list (dict
+    "name" "organization"
+    "protocol" "openid-connect"
+    "protocolMapper" "oidc-organization-membership-mapper"
+    "consentRequired" false
+    "config" (dict
+      "claim.name" "organization"
+      "multivalued" "true"
+      "jsonType.label" "String"
+      "id.token.claim" "true"
+      "access.token.claim" "true"
+      "userinfo.token.claim" "true"
+      "introspection.token.claim" "true")))
+}}
+{{- $mcpScope := dict
+  "name" $r.mcp.scope
+  "description" "Read prompts through the MCP server"
+  "protocol" "openid-connect"
+  "attributes" (dict "include.in.token.scope" "true" "display.on.consent.screen" "true")
+  "protocolMappers" (list (dict
+    "name" (printf "audience %s" $r.mcp.audience)
+    "protocol" "openid-connect"
+    "protocolMapper" "oidc-audience-mapper"
+    "consentRequired" false
+    "config" (dict
+      "included.custom.audience" $r.mcp.audience
+      "access.token.claim" "true"
+      "id.token.claim" "false"
+      "introspection.token.claim" "true")))
+}}
+{{- $_ := set $realm "clientScopes" (list $orgScope $mcpScope) }}
+
+{{- /* Clients */}}
+{{- $web := dict
+  "clientId" $r.webClient.clientId
+  "name" "Prompts on the Job"
+  "enabled" true
+  "protocol" "openid-connect"
+  "publicClient" false
+  "clientAuthenticatorType" "client-secret"
+  "secret" "$(env:POTJ_WEB_CLIENT_SECRET)"
+  "standardFlowEnabled" true
+  "implicitFlowEnabled" false
+  "directAccessGrantsEnabled" false
+  "serviceAccountsEnabled" false
+  "frontchannelLogout" true
+  "rootUrl" $www
+  "baseUrl" "/"
+  "redirectUris" (list (printf "%s/oidc/callback" $www))
+  "webOrigins" (list "+")
+  "attributes" (dict
+    "pkce.code.challenge.method" "S256"
+    "post.logout.redirect.uris" (printf "%s/oidc/logged-out" $www))
+  "defaultClientScopes" (list "web-origins" "acr" "profile" "roles" "basic" "email" "organization")
+  "optionalClientScopes" (list "offline_access" $r.mcp.scope)
+}}
+{{- $clients := list $web }}
+{{- if .Values.local.enabled }}
+{{- $clients = append $clients (dict
+  "clientId" .Values.local.testClient
+  "name" "MCP test client (local only)"
+  "enabled" true
+  "protocol" "openid-connect"
+  "publicClient" true
+  "standardFlowEnabled" false
+  "implicitFlowEnabled" false
+  "directAccessGrantsEnabled" true
+  "defaultClientScopes" (list "profile" "email" "roles" "basic" "organization" $r.mcp.scope)
+  "optionalClientScopes" (list)
+) }}
+{{- end }}
+{{- $_ := set $realm "clients" $clients }}
+
+{{- /* Dynamic Client Registration policies (anonymous). Same names as the
+realm defaults, so keycloak-config-cli updates those instead of adding more. */}}
+{{- $trusted := list }}
+{{- $mustMatch := "true" }}
+{{- if $r.dcr.enabled }}
+{{- $trusted = $r.dcr.trustedHosts }}
+{{- $mustMatch = "false" }}
+{{- end }}
+{{- $policies := list
+  (dict "name" "Trusted Hosts" "providerId" "trusted-hosts" "subType" "anonymous" "subComponents" dict
+    "config" (dict
+      "host-sending-registration-request-must-match" (list $mustMatch)
+      "client-uris-must-match" (list "true")
+      "trusted-hosts" $trusted))
+  (dict "name" "Allowed Client Scopes" "providerId" "allowed-client-templates" "subType" "anonymous" "subComponents" dict
+    "config" (dict
+      "allow-default-scopes" (list "true")
+      "allowed-client-scopes" $r.dcr.allowedClientScopes))
+  (dict "name" "Max Clients Limit" "providerId" "max-clients" "subType" "anonymous" "subComponents" dict
+    "config" (dict "max-clients" (list (toString $r.dcr.maxClients))))
+}}
+{{- $_ := set $realm "components" (dict "org.keycloak.services.clientregistration.policy.ClientRegistrationPolicy" $policies) }}
+
+{{- /* Identity providers and organizations from the municipality list */}}
+{{- $idps := list }}
+{{- $orgs := list }}
+{{- range .Values.municipalities }}
+{{- $m := . }}
+{{- $org := dict "alias" $m.slug "name" ($m.name | default $m.slug) "enabled" (ne (toString $m.active) "false") }}
+{{- $domains := list }}
+{{- range ($m.emailDomains | default list) }}
+{{- $d := dict "name" . }}
+{{- if $m.idp }}
+{{- $_ := set $d "verified" true }}
+{{- $_ := set $d "identityProviderAlias" $m.slug }}
+{{- end }}
+{{- $domains = append $domains $d }}
+{{- end }}
+{{- $_ := set $org "domains" $domains }}
+{{- if $m.idp }}
+{{- $idp := $m.idp }}
+{{- $type := $idp.type | default "oidc" }}
+{{- $config := dict "hideOnLogin" "true" "syncMode" "IMPORT" }}
+{{- if eq $type "oidc" }}
+{{- $_ := set $config "issuer" ($idp.issuer | default "") }}
+{{- $_ := set $config "clientId" ($idp.clientId | default "") }}
+{{- $_ := set $config "clientAuthMethod" "client_secret_post" }}
+{{- $_ := set $config "validateSignature" "true" }}
+{{- $_ := set $config "useJwksUrl" "true" }}
+{{- $_ := set $config "pkceEnabled" "true" }}
+{{- $_ := set $config "pkceMethod" "S256" }}
+{{- $_ := set $config "defaultScope" "openid email profile" }}
+{{- if $idp.clientSecretRef }}
+{{- $_ := set $config "clientSecret" (printf "$(env:%s)" (include "potj-idm.idpSecretEnv" $m.slug)) }}
+{{- end }}
+{{- end }}
+{{- /* Endpoints (authorizationUrl, tokenUrl, jwksUrl, userInfoUrl,
+logoutUrl) or SAML settings go in idp.config. */}}
+{{- range $k, $v := ($idp.config | default dict) }}
+{{- $_ := set $config $k (toString $v) }}
+{{- end }}
+{{- $idps = append $idps (dict
+  "alias" $m.slug
+  "displayName" ($m.name | default $m.slug)
+  "providerId" $type
+  "enabled" (ne (toString $m.active) "false")
+  "trustEmail" true
+  "firstBrokerLoginFlowAlias" "first broker login"
+  "config" $config) }}
+{{- $_ := set $org "identityProviders" (list (dict "alias" $m.slug)) }}
+{{- end }}
+{{- if $.Values.local.enabled }}
+{{- $members := list }}
+{{- range $.Values.local.users }}
+{{- if eq .organization $m.slug }}
+{{- $members = append $members (dict "username" .username) }}
+{{- end }}
+{{- end }}
+{{- if $members }}
+{{- $_ := set $org "members" $members }}
+{{- end }}
+{{- end }}
+{{- $orgs = append $orgs $org }}
+{{- end }}
+{{- if $idps }}
+{{- $_ := set $realm "identityProviders" $idps }}
+{{- end }}
+{{- if $orgs }}
+{{- $_ := set $realm "organizations" $orgs }}
+{{- end }}
+
+{{- /* Local test users */}}
+{{- if .Values.local.enabled }}
+{{- $users := list }}
+{{- range .Values.local.users }}
+{{- $users = append $users (dict
+  "username" .username
+  "email" .username
+  "emailVerified" true
+  "enabled" true
+  "firstName" .firstName
+  "lastName" .lastName
+  "credentials" (list (dict "type" "password" "value" .password "temporary" false))) }}
+{{- end }}
+{{- $_ := set $realm "users" $users }}
+{{- end }}
+{{- $realm = mustMergeOverwrite $realm (deepCopy .Values.realm.extra) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "potj-idm.fullname" . }}-realm
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj-idm.labels" . | nindent 4 }}
+data:
+  {{ $r.name }}.yaml: |
+    {{- toYaml $realm | nindent 4 }}

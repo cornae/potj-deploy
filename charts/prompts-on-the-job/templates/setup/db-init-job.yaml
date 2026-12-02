@@ -1,0 +1,135 @@
+{{- $fullname := include "potj.fullname" . }}
+{{- $pg := .Values.postgresql }}
+{{- $super := include "potj.superuserSecret" . }}
+# db-init (plan §4.3): pgvector, default privileges (§5.3) and grants on
+# everything that exists. Superuser in CNPG mode, admin role in external
+# mode. Idempotent.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $fullname }}-db-init
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "db-init") | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: {{ .Values.setup.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.setup.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "potj.componentLabels" (dict "ctx" . "component" "db-init") | nindent 8 }}
+    spec:
+      {{- include "potj.podCommon" . | nindent 6 }}
+      restartPolicy: Never
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: db-init
+          # The CNPG operand image: has psql, pinned with the cluster.
+          image: {{ $pg.cnpg.imageName }}
+          imagePullPolicy: IfNotPresent
+          command: [bash, -c]
+          args:
+            - |
+              set -euo pipefail
+              for role in "$ADMIN_ROLE" "$APP_ROLE" "$MCP_ROLE"; do
+                [[ "$role" =~ ^[a-z_][a-z0-9_]*$ ]] || { echo "invalid role name: $role" >&2; exit 1; }
+              done
+              deadline=$(( $(date +%s) + WAIT_SECONDS ))
+              db_ready() { psql -Atqc 'select 1' >/dev/null 2>&1; }
+              roles_ready() {
+                [ "$(psql -Atq -v app="$APP_ROLE" -v mcp="$MCP_ROLE" \
+                  <<<"select count(*) from pg_roles where rolname in (:'app', :'mcp')")" = 2 ]
+              }
+              wait_for() {
+                until "$1"; do
+                  if [ "$(date +%s)" -ge "$deadline" ]; then
+                    echo "timed out waiting for: $2" >&2
+                    exit 1
+                  fi
+                  echo "waiting for $2"
+                  sleep 5
+                done
+              }
+              wait_for db_ready "the database"
+              wait_for roles_ready "roles $APP_ROLE and $MCP_ROLE"
+              psql -v ON_ERROR_STOP=1 -v db="$PGDATABASE" -v admin="$ADMIN_ROLE" \
+                -v app="$APP_ROLE" -v mcp="$MCP_ROLE" <<'SQL'
+              CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;
+              GRANT CONNECT ON DATABASE :"db" TO :"app", :"mcp";
+              GRANT USAGE ON SCHEMA public TO :"app", :"mcp";
+              -- Tables created later by the admin role (migrations, new hubs).
+              ALTER DEFAULT PRIVILEGES FOR ROLE :"admin"
+                GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO :"app";
+              ALTER DEFAULT PRIVILEGES FOR ROLE :"admin"
+                GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO :"app";
+              ALTER DEFAULT PRIVILEGES FOR ROLE :"admin"
+                GRANT SELECT ON TABLES TO :"mcp";
+              -- Everything that already exists: public and the hub schemas.
+              SELECT set_config('potj.app', :'app', false),
+                     set_config('potj.mcp', :'mcp', false);
+              DO $do$
+              DECLARE
+                s text;
+                app text := current_setting('potj.app');
+                mcp text := current_setting('potj.mcp');
+              BEGIN
+                FOR s IN SELECT nspname FROM pg_namespace
+                         WHERE nspname = 'public' OR nspname LIKE 'org\_%'
+                LOOP
+                  EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I, %I', s, app, mcp);
+                  EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO %I', s, app);
+                  EXECUTE format('GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA %I TO %I', s, app);
+                  EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', s, mcp);
+                END LOOP;
+              END
+              $do$;
+              SQL
+              echo "db-init done"
+          env:
+            - name: WAIT_SECONDS
+              value: {{ .Values.setup.dbInit.waitSeconds | quote }}
+            - name: PGHOST
+              value: {{ include "potj.dbHostPrimary" . | quote }}
+            - name: PGPORT
+              value: {{ include "potj.dbPort" . | quote }}
+            - name: PGDATABASE
+              value: {{ $pg.database | quote }}
+            - name: PGSSLMODE
+              value: {{ include "potj.sslmode" . | quote }}
+            {{- with include "potj.dbCaFile" . }}
+            - name: PGSSLROOTCERT
+              value: {{ . | quote }}
+            {{- end }}
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef: {name: {{ $super }}, key: username}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: {name: {{ $super }}, key: password}
+            - name: PGCONNECT_TIMEOUT
+              value: "5"
+            {{- range $role := list "admin" "app" "mcp" }}
+            - name: {{ upper $role }}_ROLE
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "potj.roleSecret" (dict "ctx" $ "role" $role) }}
+                  key: username
+            {{- end }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- include "potj.caVolumeMounts" . | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- include "potj.caVolumes" . | nindent 8 }}

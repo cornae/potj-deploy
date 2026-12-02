@@ -1,0 +1,13 @@
+# potj-gateway in production: only when the installation brings its own
+# Gateway. With a platform-provided Gateway, skip this release and set
+# parentRefs in idm.yaml / app.yaml instead (README "Production").
+domain: prompts.example.org
+gatewayClassName: platform-gateway-class   # the platform's GatewayClass
+listeners:
+  httpsPort: 443
+  http:
+    enabled: true
+    port: 80
+tls:
+  # An ACME ClusterIssuer (Let's Encrypt) or the provider's issuer.
+  clusterIssuer: letsencrypt

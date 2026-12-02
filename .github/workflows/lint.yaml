@@ -1,0 +1,54 @@
+name: Lint
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  charts:
+    name: Charts and scripts
+    runs-on: ubuntu-latest
+    env:
+      KUBECONFORM_VERSION: v0.8.0
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: azure/setup-helm@v5.1.0
+
+      - name: Install kubeconform
+        run: |
+          base="https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "$base/kubeconform-linux-amd64.tar.gz"
+          curl -fsSLO "$base/CHECKSUMS"
+          grep ' kubeconform-linux-amd64.tar.gz$' CHECKSUMS | sha256sum -c -
+          tar xzf kubeconform-linux-amd64.tar.gz kubeconform
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Show versions
+        run: |
+          helm version
+          kubeconform -v
+          shellcheck --version
+          python3 -c 'import yaml; print("PyYAML", yaml.__version__)'
+
+      # helm lint --strict, helm template (local + production examples),
+      # schema rejections, kubeconform with CRD schemas, shellcheck.
+      - name: scripts/lint.sh
+        run: ./scripts/lint.sh
+        env:
+          SKIP_MARKDOWN: "1"
+
+  markdown:
+    name: Markdown
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: DavidAnson/markdownlint-cli2-action@v25.1.0
+        with:
+          globs: "**/*.md"

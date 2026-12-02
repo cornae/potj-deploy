@@ -1,0 +1,33 @@
+# potj-idm in production with a managed PostgreSQL database.
+domain: prompts.example.org
+
+keycloak:
+  instances: 2
+  bootstrapAdmin:
+    # Created out of band (External Secrets, Sealed Secrets, vault...).
+    existingSecret: potj-keycloak-bootstrap-admin
+    serviceExistingSecret: potj-keycloak-bootstrap-service
+
+database:
+  mode: external
+  external:
+    host: postgres.example.internal
+    port: 5432
+    database: keycloak
+    existingSecret: potj-keycloak-db       # keys: username, password
+    urlProperties: sslmode=verify-full
+
+realm:
+  webClient:
+    # Managed outside the chart; key clientSecret.
+    existingSecret: true
+
+# With a platform-provided Gateway:
+# gateway:
+#   parentRefs:
+#     - name: shared-gateway
+#       namespace: gateway-system
+#       sectionName: https-auth-prompts
+
+local:
+  enabled: false

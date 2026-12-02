@@ -1,0 +1,31 @@
+{{- $slugs := list }}
+{{- range .Values.municipalities }}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9-]*$" (toString .slug)) }}
+{{- fail (printf "municipality slug %q: only a-z, 0-9 and -, starting with a letter or digit" (toString .slug)) }}
+{{- end }}
+{{- if gt (len (printf "org_%s" .slug)) 63 }}
+{{- fail (printf "municipality slug %q: schema name longer than 63 bytes" .slug) }}
+{{- end }}
+{{- $schema := .slug | replace "-" "_" }}
+{{- if has $schema $slugs }}
+{{- fail (printf "municipality slug %q is listed twice (or clashes after - -> _)" .slug) }}
+{{- end }}
+{{- $slugs = append $slugs $schema }}
+{{- end }}
+# The municipality list for kik_hubs_sync. A hook resource, so the
+# pre-upgrade setup Job sees the new list (normal resources are only
+# updated after pre-upgrade hooks).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "potj.fullname" . }}-municipalities
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "setup") | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,pre-upgrade
+    helm.sh/hook-weight: "-20"
+    helm.sh/hook-delete-policy: before-hook-creation
+data:
+  municipalities.yaml: |
+    {{- dict "municipalities" .Values.municipalities | toYaml | nindent 4 }}

@@ -1,0 +1,102 @@
+{{- $fullname := include "potj-idm.fullname" . }}
+{{- $kc := .Values.keycloak }}
+apiVersion: k8s.keycloak.org/v2beta1
+kind: Keycloak
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj-idm.labels" . | nindent 4 }}
+    app.kubernetes.io/component: keycloak
+spec:
+  instances: {{ $kc.instances }}
+  {{- with $kc.image }}
+  image: {{ . }}
+  {{- end }}
+  startOptimized: {{ $kc.startOptimized }}
+  {{- with $kc.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  db:
+    vendor: postgres
+    {{- if eq .Values.database.mode "cnpg" }}
+    host: {{ include "potj-idm.dbClusterName" . }}-rw
+    port: 5432
+    database: {{ .Values.database.cnpg.database }}
+    usernameSecret:
+      name: {{ include "potj-idm.dbClusterName" . }}-app
+      key: username
+    passwordSecret:
+      name: {{ include "potj-idm.dbClusterName" . }}-app
+      key: password
+    {{- else }}
+    {{- with .Values.database.external }}
+    {{- if .urlProperties }}
+    url: {{ printf "jdbc:postgresql://%s:%v/%s?%s" .host .port .database .urlProperties | quote }}
+    {{- else }}
+    host: {{ .host }}
+    port: {{ .port }}
+    database: {{ .database }}
+    {{- end }}
+    usernameSecret:
+      name: {{ .existingSecret }}
+      key: username
+    passwordSecret:
+      name: {{ .existingSecret }}
+      key: password
+    {{- end }}
+    {{- end }}
+  # TLS ends at the Gateway; Keycloak serves plain HTTP inside the cluster.
+  http:
+    httpEnabled: true
+  hostname:
+    hostname: {{ include "potj-idm.authUrl" . | quote }}
+    strict: true
+    backchannelDynamic: false
+  proxy:
+    headers: xforwarded
+  # Routing goes through the Gateway (httproute.yaml), not an Ingress.
+  ingress:
+    enabled: false
+  networkPolicy:
+    enabled: {{ $kc.networkPolicy.enabled }}
+  bootstrapAdmin:
+    user:
+      secret: {{ include "potj-idm.bootstrapAdminSecret" . }}
+    service:
+      secret: {{ include "potj-idm.bootstrapServiceSecret" . }}
+  {{- if or $kc.features.enabled $kc.features.disabled }}
+  features:
+    {{- with $kc.features.enabled }}
+    enabled:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with $kc.features.disabled }}
+    disabled:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+  {{- end }}
+  {{- with $kc.additionalOptions }}
+  additionalOptions:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  resources:
+    {{- toYaml $kc.resources | nindent 4 }}
+  {{- if $kc.restrictedPodSecurity }}
+  unsupported:
+    podTemplate:
+      spec:
+        securityContext:
+          runAsNonRoot: true
+          seccompProfile:
+            type: RuntimeDefault
+        containers:
+          - securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop: [ALL]
+  {{- end }}
+  {{- with $kc.extraSpec }}
+  {{- toYaml . | nindent 2 }}
+  {{- end }}

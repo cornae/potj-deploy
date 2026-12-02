@@ -1,0 +1,69 @@
+# prompts-on-the-job in production with a managed PostgreSQL server.
+domain: prompts.example.org
+
+imagePullSecrets:
+  - name: ghcr-pull
+image:
+  tag: "1.0.0"        # immutable tag of server + assets (same build)
+mcp:
+  image:
+    tag: "1.0.0"      # gomcp tag tested with this server tag
+  database:
+    target: replica
+
+secrets:
+  # Keys: KIK_SECRET_KEY, KIK_OS_SECRET_KEY, KIK_ADMIN_PASSWORD,
+  # KIK_LLM_API_KEY, KIK_EMAIL_PASSWORD.
+  existingSecret: potj-web-secrets
+valkey:
+  existingSecret: potj-valkey            # key: password
+
+web:
+  replicas: 2
+  config:
+    KIK_ADMIN_EMAIL: beheer@example.org
+    KIK_LLM_BASE_URL: https://llm.example.org/v1
+    KIK_LLM_MODEL: some-model
+    KIK_EMAIL_BACKEND: django.core.mail.backends.smtp.EmailBackend
+    KIK_EMAIL_HOST: smtp.example.org
+    KIK_EMAIL_PORT: "587"
+    KIK_EMAIL_USER: prompts@example.org
+    KIK_EMAIL_USE_TLS: "1"
+    KIK_EMAIL_FROM: prompts@example.org
+
+persistence:
+  storageClass: platform-rwx           # the provider's ReadWriteMany class
+
+postgresql:
+  mode: external
+  database: potj
+  external:
+    host: potj-primary.postgres.example.internal
+    replicaHost: potj-replica.postgres.example.internal
+    port: 5432
+    sslmode: verify-full
+    caSecret: potj-db-ca                 # key: ca.crt
+    adminUserSecret: potj-db-admin       # keys: username, password
+    appUserSecret: potj-db-app
+    mcpUserSecret: potj-db-mcp
+
+networkPolicy:
+  enabled: true
+  # Where the platform's Gateway pods run.
+  gatewayPeers:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: gateway-system
+  egress:
+    database:
+      - ipBlock:
+          cidr: 10.20.0.0/24             # the managed database subnet
+
+# With a platform-provided Gateway:
+# httpRoutes:
+#   www:
+#     parentRefs:
+#       - {name: shared-gateway, namespace: gateway-system, sectionName: https-www-prompts}
+#   mcp:
+#     parentRefs:
+#       - {name: shared-gateway, namespace: gateway-system, sectionName: https-mcp-prompts}

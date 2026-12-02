@@ -1,0 +1,127 @@
+# Interfaces between the pieces
+
+The deployment plan is [plan.md](plan.md). This file fixes the contracts
+between the repositories so they can be built in parallel. Change it only
+together with every side that depends on it.
+
+## Images (local development)
+
+Built locally and loaded into the k3d cluster with `k3d image import -c
+haven`. Production tags come later from CI.
+
+| Image | Built from | Listens on |
+| --- | --- | --- |
+| `potj/server:dev` | prompts-on-the-job, `container/Containerfile`, target `server` | 8000 (daphne) |
+| `potj/assets:dev` | prompts-on-the-job, `container/Containerfile`, target `assets` | 8080 (unprivileged nginx), serves `/assets/` |
+| `potj/gomcp:dev` | gomcp, `Containerfile` | 8000 |
+
+All images run as a non-root numeric UID and work with
+`readOnlyRootFilesystem: true` plus an `emptyDir` on `/tmp` (the server
+image may also need its data volume on `/srv/data`).
+
+## Server image (Kik-OS / Prompts)
+
+Image `ENV`: `KIK_TENANCY=schemas`, `DJANGO_SETTINGS_MODULE=potj.settings`.
+
+Entrypoint commands (`container/entrypoint.sh`):
+
+| Command | Does | Runs as DB role |
+| --- | --- | --- |
+| `web` | daphne on 8000 | `potj_app` |
+| `k8s-setup` | 1. `migrate` (central); 2. `kik_hubs_sync --file "$KIK_MUNICIPALITIES_FILE" --grant-usage-to "$KIK_GRANT_USAGE_TO"`; 3. `kik_setup` (first admin + LLM; no hub). No `collectstatic`. | `potj_admin` |
+| `wait-migrations` | Loops `migrate --check` (every 5 s) until it succeeds, then exits 0 | `potj_app` |
+| `setup` | Unchanged (compose) | — |
+
+The database role is chosen only by `KIK_DATABASE_USER` /
+`KIK_DATABASE_PASSWORD`; there are no separate admin variables.
+
+Environment (besides the existing `KIK_*`, see `.env.example`):
+
+| Variable | Meaning |
+| --- | --- |
+| `KIK_MUNICIPALITIES_FILE` | Path to the municipality list (YAML, below) |
+| `KIK_GRANT_USAGE_TO` | Comma-separated roles that get `USAGE` on every hub schema, e.g. `potj_app,potj_mcp` |
+| `KIK_OIDC_CREATE_HUBS` | `yes` (default, old behaviour) / `no`: sign-in never creates hubs |
+| `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` | Extra CA bundle (local `haven-ca` + system roots) |
+
+HTTP: `GET /healthz` → `200 ok`, no authentication, no hub, no database
+query. Behind a proxy that sets `X-Forwarded-Proto`.
+
+## Municipality list
+
+One file, passed to both the app release (hubs) and the idm release
+(Keycloak organizations). Unknown keys are ignored by each consumer.
+
+```yaml
+municipalities:
+  - slug: leiden            # [a-z0-9-], kik_oidc.hubs rules; hub slug and organization alias
+    name: Gemeente Leiden
+    active: true            # false: hub deactivated, organization disabled
+    emailDomains: [leiden.nl]
+    idp:                    # optional locally (test users live in the realm)
+      type: oidc
+      issuer: https://login.example/...
+      clientId: abc
+      clientSecretRef: {name: idp-leiden, key: clientSecret}
+```
+
+`kik_hubs_sync` creates missing hubs (`name`, `slug`), provisions and
+migrates their schemas, updates names, sets `is_active` from `active`, and
+deactivates hubs missing from the list. It never drops a schema. It is
+idempotent. Hub schema name: `org_` + slug with `-` → `_`.
+
+## Identity
+
+- Issuer: `https://auth.<domain>/realms/potj` (local:
+  `https://auth.potj.localhost:8443/realms/potj`).
+- Client `potj-web`: confidential, standard flow, PKCE S256, redirect
+  `https://www.<domain>/oidc/callback`, post-logout
+  `https://www.<domain>/oidc/logged-out`. Secret in Kubernetes Secret
+  `potj-web-oidc` key `clientSecret`.
+- Keycloak Organizations enabled; one organization per municipality, alias =
+  slug. Default client scope `organization` so ID token, access token and
+  UserInfo carry the `organization` claim.
+- Consumers accept the `organization` claim as: a string; a list of strings;
+  or an object whose keys are aliases. It must resolve to exactly one slug,
+  otherwise the sign-in / request is refused.
+- Client scope `prompt:read` (optional scope) with an audience mapper adding
+  `prompt-gallery-api` to access tokens.
+- Local test client `potj-mcp-test`: public, direct access grants on, scopes
+  `prompt:read organization` — local realm only, for automated checks.
+- Local test users: `alice@leiden.test` (organization `leiden`),
+  `bob@utrecht.test` (organization `utrecht`), password `test` — local only.
+
+## MCP server (gomcp)
+
+Environment: `DSN` (`postgresql://`), `ISSUER`, `AUDIENCE`
+(`prompt-gallery-api`), `URL` (`https://mcp.<domain>/`), `TRANSPORT=sse`,
+`PORT=8000`, optional `SSL_CERT_FILE`.
+
+HTTP: `GET /healthz` → 200 without DB; `GET /readyz` → 200 when the DB
+answers a ping. `/mcp` and `/.well-known/oauth-protected-resource` as now.
+
+Organization comes from the `organization` claim (rules above); queries run
+in schema `org_<slug>` (`SET LOCAL search_path` in a transaction, or
+qualified names). A token without a usable organization gets 403.
+
+## Database roles
+
+`potj_admin` (owner, migrations), `potj_app` (DML only), `potj_mcp`
+(SELECT only). See plan §5.3. pgvector is created by `db-init` in `public`.
+
+## Local cluster (haven-container)
+
+- Gateway API CRDs (standard channel) installed; GatewayClass `traefik`.
+- Traefik Gateway listeners: HTTP on port 8000, HTTPS on port 8443 (Traefik
+  entrypoint ports). Charts take listener ports as values.
+- From the host: `http://*.localhost:8080`, `https://*.localhost:8443`.
+- In the cluster: names in `localAccess.clusterDomains` (default
+  `potj.localhost`) resolve to the ClusterIP Service
+  `traefik-cluster.haven.svc` (80/8080 → web, 443/8443 → websecure), so
+  `https://<name>.potj.localhost:8443` works from pods as from the host.
+  Exception: curl resolves `*.localhost` to 127.0.0.1 itself and ignores
+  DNS; in-pod curl needs
+  `--connect-to ::traefik-cluster.haven.svc.cluster.local:`.
+- cert-manager has Gateway API support on; ClusterIssuer `haven-ca` signs
+  certificates for Gateway listeners. The CA certificate is in Secret
+  `haven-ca-root` (key `ca.crt`) in namespace `haven`.

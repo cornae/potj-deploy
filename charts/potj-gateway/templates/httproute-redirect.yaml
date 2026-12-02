@@ -1,0 +1,54 @@
+{{- $hosts := include "potj-gateway.hosts" . | fromJson }}
+{{- if .Values.listeners.http.enabled }}
+# Everything on the HTTP listener goes to HTTPS on the same host.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ .Values.name }}-https-redirect
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj-gateway.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    - name: {{ .Values.name }}
+      sectionName: http
+  hostnames:
+    {{- range $key := keys $hosts | sortAlpha }}
+    - {{ get $hosts $key | quote }}
+    {{- end }}
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            {{- with .Values.redirect.port }}
+            port: {{ . }}
+            {{- end }}
+            statusCode: 301
+{{- end }}
+{{- if .Values.apex.enabled }}
+---
+# https://<domain>/... -> https://www.<domain>/...
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ .Values.name }}-apex-redirect
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj-gateway.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    - name: {{ .Values.name }}
+      sectionName: https-apex
+  hostnames:
+    - {{ .Values.domain | quote }}
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            hostname: {{ printf "%s.%s" .Values.hosts.www .Values.domain | quote }}
+            {{- with .Values.redirect.port }}
+            port: {{ . }}
+            {{- end }}
+            statusCode: 301
+{{- end }}

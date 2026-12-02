@@ -1,0 +1,12 @@
+apiVersion: v2
+name: potj-idm
+description: >-
+  Keycloak (official operator) as the identity provider of a Prompts on the
+  Job installation: the Keycloak CR, its database, the auth.<domain> route and
+  the potj realm (Organizations per municipality) as code via
+  keycloak-config-cli.
+type: application
+version: 0.1.0
+# Keycloak version; the operator in platform/keycloak-operator is the same.
+appVersion: "26.8.2"
+kubeVersion: ">=1.29.0-0"

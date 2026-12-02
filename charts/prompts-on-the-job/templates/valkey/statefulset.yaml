@@ -1,0 +1,107 @@
+{{- $fullname := include "potj.fullname" . }}
+{{- $v := .Values.valkey }}
+# Cache and Channels layer only: no persistence (plan §4.5).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}-valkey
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "valkey") | nindent 4 }}
+spec:
+  replicas: 1
+  serviceName: {{ $fullname }}-valkey-headless
+  selector:
+    matchLabels:
+      {{- include "potj.componentSelector" (dict "ctx" . "component" "valkey") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "potj.componentLabels" (dict "ctx" . "component" "valkey") | nindent 8 }}
+    spec:
+      {{- include "potj.podCommon" . | nindent 6 }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        # The valkey user of the alpine image.
+        runAsUser: 999
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: valkey
+          image: "{{ $v.image.repository }}:{{ $v.image.tag }}"
+          imagePullPolicy: {{ $v.image.pullPolicy }}
+          args:
+            - valkey-server
+            - --requirepass
+            - $(VALKEY_PASSWORD)
+            - --save
+            - ""
+            - --appendonly
+            - "no"
+            - --maxmemory
+            - {{ $v.maxmemory | quote }}
+            - --maxmemory-policy
+            - {{ $v.maxmemoryPolicy | quote }}
+          env:
+            - name: VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: {{ include "potj.valkeySecret" . }}, key: password}
+            - name: REDISCLI_AUTH
+              valueFrom:
+                secretKeyRef: {name: {{ include "potj.valkeySecret" . }}, key: password}
+          ports:
+            - name: valkey
+              containerPort: 6379
+          readinessProbe:
+            exec:
+              command: [sh, -c, '[ "$(valkey-cli ping)" = PONG ]']
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: valkey
+            periodSeconds: 20
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          resources:
+            {{- toYaml $v.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-valkey
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "valkey") | nindent 4 }}
+spec:
+  selector:
+    {{- include "potj.componentSelector" (dict "ctx" . "component" "valkey") | nindent 4 }}
+  ports:
+    - name: valkey
+      port: 6379
+      targetPort: valkey
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-valkey-headless
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "valkey") | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "potj.componentSelector" (dict "ctx" . "component" "valkey") | nindent 4 }}
+  ports:
+    - name: valkey
+      port: 6379
+      targetPort: valkey

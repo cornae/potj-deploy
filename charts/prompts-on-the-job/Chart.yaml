@@ -1,0 +1,11 @@
+apiVersion: v2
+name: prompts-on-the-job
+description: >-
+  Prompts on the Job (Kik-OS + Prompts) with its MCP server (gomcp): web,
+  assets, mcp, Valkey, the PostgreSQL cluster (CloudNativePG) or a managed
+  database, and the setup Jobs. One release is one installation.
+type: application
+version: 0.1.0
+# The tested pair of images is pinned in values.yaml (image.tag, mcp.image.tag).
+appVersion: "0.1.0"
+kubeVersion: ">=1.29.0-0"

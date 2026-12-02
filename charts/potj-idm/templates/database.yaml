@@ -1,0 +1,46 @@
+{{- if eq .Values.database.mode "cnpg" }}
+{{- $c := .Values.database.cnpg }}
+# Keycloak's own PostgreSQL cluster (plan §5.3): independent of the
+# application database, backed up and upgraded on its own schedule.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ include "potj-idm.dbClusterName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj-idm.labels" . | nindent 4 }}
+    app.kubernetes.io/component: database
+spec:
+  instances: {{ $c.instances }}
+  imageName: {{ $c.imageName }}
+  bootstrap:
+    initdb:
+      database: {{ $c.database }}
+      owner: {{ $c.owner }}
+  storage:
+    size: {{ $c.storage.size }}
+    {{- with $c.storage.storageClass }}
+    storageClass: {{ . }}
+    {{- end }}
+  resources:
+    {{- toYaml $c.resources | nindent 4 }}
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: kubernetes.io/hostname
+    podAntiAffinityType: {{ $c.podAntiAffinityType }}
+  {{- with $c.parameters }}
+  postgresql:
+    parameters:
+      {{- toYaml . | nindent 6 }}
+  {{- end }}
+  inheritedMetadata:
+    labels:
+      app.kubernetes.io/part-of: prompts-on-the-job
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+{{- else if eq .Values.database.mode "external" }}
+{{- if not (and .Values.database.external.host .Values.database.external.existingSecret) }}
+{{- fail "database.external.host and database.external.existingSecret are required in database.mode=external" }}
+{{- end }}
+{{- else }}
+{{- fail "database.mode must be cnpg or external" }}
+{{- end }}

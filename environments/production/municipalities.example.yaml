@@ -1,0 +1,18 @@
+# The onboarded municipalities (plan §6.4). Copy to municipalities.yaml.
+# Secrets stay out of git: each IdP client secret is a Kubernetes Secret.
+municipalities:
+  - slug: voorbeeld
+    name: Gemeente Voorbeeld
+    active: true
+    emailDomains: [voorbeeld.nl]
+    idp:
+      type: oidc
+      issuer: https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0
+      clientId: 00000000-0000-0000-0000-000000000000
+      clientSecretRef: {name: idp-voorbeeld, key: clientSecret}
+      # Keycloak does not discover OIDC endpoints on import: give them here.
+      config:
+        authorizationUrl: https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/oauth2/v2.0/authorize
+        tokenUrl: https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/oauth2/v2.0/token
+        jwksUrl: https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/discovery/v2.0/keys
+        logoutUrl: https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/oauth2/v2.0/logout

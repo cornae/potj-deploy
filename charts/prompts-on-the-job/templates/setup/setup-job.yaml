@@ -1,0 +1,66 @@
+{{- $fullname := include "potj.fullname" . }}
+{{- $pg := .Values.postgresql }}
+# setup (plan §4.3, §4.7): migrate, kik_hubs_sync from the municipality list
+# (+ USAGE grants on hub schemas), kik_setup. Runs as the admin role; the
+# only pod with those credentials. Kept until the next run for its logs.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $fullname }}-setup
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "setup") | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: {{ .Values.setup.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.setup.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "potj.componentLabels" (dict "ctx" . "component" "setup") | nindent 8 }}
+      annotations:
+        checksum/municipalities: {{ toJson .Values.municipalities | sha256sum }}
+    spec:
+      {{- include "potj.podCommon" . | nindent 6 }}
+      restartPolicy: Never
+      securityContext:
+        {{- toYaml (mustMergeOverwrite (deepCopy .Values.podSecurityContext) .Values.web.podSecurityContext) | nindent 8 }}
+      initContainers:
+        {{- include "potj.caInitContainer" . | nindent 8 }}
+      containers:
+        - name: setup
+          image: {{ include "potj.serverImage" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [k8s-setup]
+          env:
+            {{- include "potj.webEnv" . | nindent 12 }}
+            {{- include "potj.dbEnv" (dict "ctx" . "role" "admin" "host" (include "potj.dbHostPrimary" .)) | nindent 12 }}
+            - name: KIK_MUNICIPALITIES_FILE
+              value: /etc/potj/municipalities/municipalities.yaml
+            - name: KIK_GRANT_USAGE_TO
+              value: {{ printf "%s,%s" $pg.roles.app $pg.roles.mcp | quote }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.setup.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: data-scratch
+              mountPath: /srv/data
+            - name: municipalities
+              mountPath: /etc/potj/municipalities
+              readOnly: true
+            {{- include "potj.caVolumeMounts" . | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: data-scratch
+          emptyDir: {}
+        - name: municipalities
+          configMap:
+            name: {{ $fullname }}-municipalities
+        {{- include "potj.caVolumes" . | nindent 8 }}

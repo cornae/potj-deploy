@@ -1,0 +1,47 @@
+{{- $fullname := include "potj.fullname" . }}
+{{- $components := dict "web" .Values.web "assets" .Values.assets }}
+{{- if .Values.mcp.enabled }}
+{{- $_ := set $components "mcp" .Values.mcp }}
+{{- end }}
+{{- range $name := keys $components | sortAlpha }}
+{{- $c := get $components $name }}
+{{- if and $c.pdb $c.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-{{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" $ "component" $name) | nindent 4 }}
+spec:
+  minAvailable: {{ $c.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "potj.componentSelector" (dict "ctx" $ "component" $name) | nindent 6 }}
+{{- end }}
+{{- if and $c.autoscaling $c.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $fullname }}-{{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" $ "component" $name) | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $fullname }}-{{ $name }}
+  minReplicas: {{ $c.autoscaling.minReplicas }}
+  maxReplicas: {{ $c.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $c.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}
+{{- end }}

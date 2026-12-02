@@ -1,0 +1,16 @@
+# Packaged charts and dependency archives
+*.tgz
+charts/*/charts/
+
+# Local overrides and secrets
+*.local.yaml
+.env
+
+# Lint/e2e output
+results/
+
+# macOS / editors
+.DS_Store
+.idea/
+.vscode/
+*.swp

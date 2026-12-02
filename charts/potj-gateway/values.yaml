@@ -1,0 +1,60 @@
+# One Gateway per Prompts on the Job installation (plan §4.6). Install it
+# before potj-idm and prompts-on-the-job; both attach their HTTPRoutes to it.
+# Only the core, standard-channel Gateway API (gateway.networking.k8s.io/v1).
+
+# -- Base domain: listeners for www.<domain>, mcp.<domain> and auth.<domain>.
+domain: ""
+
+# -- Name of the Gateway. The app and idm charts refer to it (gateway.name).
+name: potj
+
+# -- GatewayClass of the platform's Gateway API implementation (required).
+gatewayClassName: ""
+
+# -- Host name prefixes; the listener section names are https-<key>.
+hosts:
+  www: www
+  mcp: mcp
+  auth: auth
+
+# -- Also serve the apex <domain> and redirect it to www.<domain>. Off by
+# default because the apex is often served elsewhere.
+apex:
+  enabled: false
+
+listeners:
+  # -- Port of the HTTPS listeners. Must match the implementation's
+  # entrypoint (Traefik in haven-container: 8443).
+  httpsPort: 443
+  http:
+    # -- HTTP listener that only redirects to HTTPS.
+    enabled: true
+    # -- Port of the HTTP listener (Traefik in haven-container: 8000).
+    port: 80
+
+redirect:
+  # -- Port in the Location header of the HTTP->HTTPS redirect, when the
+  # public HTTPS port is not 443 (local: 8443). Empty: the scheme's default.
+  port: null
+
+tls:
+  # -- cert-manager ClusterIssuer for the listener certificates
+  # (local: haven-ca). Needs cert-manager's Gateway API support.
+  clusterIssuer: ""
+  # -- Namespaced cert-manager Issuer instead of a ClusterIssuer.
+  issuer: ""
+  # -- Secret name per host; default <name>-<host>-tls. With no issuer the
+  # secrets must be provided some other way.
+  secretNames: {}
+
+# -- Which namespaces may attach routes to the HTTPS listeners.
+allowedRoutes:
+  namespaces:
+    from: Same
+
+# -- Extra Gateway annotations / labels (e.g. implementation specific).
+annotations: {}
+labels: {}
+
+# -- Gateway spec.infrastructure (labels/annotations for generated resources).
+infrastructure: {}

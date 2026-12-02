@@ -1,0 +1,209 @@
+# Keycloak for one Prompts on the Job installation (plan §6). Requires the
+# Keycloak operator (platform/keycloak-operator) and, in database.mode=cnpg,
+# the CloudNativePG operator (platform/cnpg). Install after potj-gateway and
+# before the application release.
+
+nameOverride: ""
+fullnameOverride: ""
+
+# -- Base domain: Keycloak is served on auth.<domain>, the web client
+# redirects to www.<domain>.
+domain: ""
+
+# -- Public HTTPS port when it is not 443 (local k3d: 8443). Appended to
+# every public URL (hostname, redirect URIs).
+externalPort: null
+
+hosts:
+  auth: auth
+  www: www
+
+# -- Gateway the auth route attaches to. Default: the potj-gateway release's
+# Gateway (gateway.name) in this namespace, listener https-auth.
+gateway:
+  name: potj
+  namespace: ""
+  sectionName: https-auth
+  # -- Full parentRefs override (e.g. a platform-provided Gateway).
+  parentRefs: []
+
+httpRoute:
+  enabled: true
+  # -- Extra filters (e.g. an ExtensionRef rate limit) on the auth route.
+  filters: []
+  annotations: {}
+
+keycloak:
+  # -- Number of Keycloak pods (clustered through the operator's headless
+  # service).
+  instances: 2
+  # -- Keycloak image; empty uses the operator's default (same version).
+  image: ""
+  # -- Optimized image (kc.sh build done ahead of time).
+  startOptimized: false
+  imagePullSecrets: []
+  resources:
+    requests:
+      cpu: 250m
+      memory: 768Mi
+    limits:
+      memory: 1536Mi
+  # -- Keycloak features to enable/disable (organization is on by default
+  # in Keycloak 26).
+  features:
+    enabled: []
+    disabled: []
+  # -- Extra Keycloak options as {name, value} or {name, secret}.
+  additionalOptions: []
+  # -- Make the Keycloak pods match Pod Security "restricted" through the
+  # operator's podTemplate (seccomp, no privilege escalation, drop ALL).
+  restrictedPodSecurity: true
+  # -- Let the operator create its own NetworkPolicy for the Keycloak pods.
+  networkPolicy:
+    enabled: true
+  # -- Merged into the Keycloak CR spec as-is.
+  extraSpec: {}
+  bootstrapAdmin:
+    # -- Secret with keys username/password for the bootstrap admin user.
+    # Empty: generated (<fullname>-bootstrap-admin) and kept across upgrades.
+    existingSecret: ""
+    # -- Secret with keys client-id/client-secret for the bootstrap admin
+    # service account (used by keycloak-config-cli). Empty: generated
+    # (<fullname>-bootstrap-service).
+    serviceExistingSecret: ""
+
+database:
+  # -- cnpg: an own CloudNativePG Cluster in this release; external: a
+  # database on a managed PostgreSQL server.
+  mode: cnpg
+  cnpg:
+    instances: 2
+    # CNPG operand image (minimal is enough for Keycloak).
+    imageName: ghcr.io/cloudnative-pg/postgresql:18.7-minimal-trixie
+    database: keycloak
+    owner: keycloak
+    storage:
+      size: 5Gi
+      # "" = the cluster's default StorageClass.
+      storageClass: ""
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 512Mi
+    # -- Spread instances over nodes.
+    podAntiAffinityType: preferred
+    parameters: {}
+  external:
+    host: ""
+    port: 5432
+    database: keycloak
+    # -- Secret with keys username and password.
+    existingSecret: ""
+    # -- Extra JDBC URL properties, e.g. sslmode=verify-full.
+    urlProperties: ""
+
+realm:
+  name: potj
+  displayName: Prompts on the Job
+  # -- Brute-force detection and event logging (plan §6.2).
+  bruteForceProtected: true
+  eventsEnabled: true
+  adminEventsEnabled: true
+  # -- Lifetimes in seconds.
+  accessTokenLifespan: 300
+  ssoSessionIdleTimeout: 1800
+  ssoSessionMaxLifespan: 36000
+  webClient:
+    clientId: potj-web
+    # -- Secret (key clientSecret) holding the potj-web client secret. Read
+    # by keycloak-config-cli and by the app release (oidc.clientSecret).
+    secretName: potj-web-oidc
+    # -- Do not create the Secret; it exists already (External Secrets...).
+    existingSecret: false
+  mcp:
+    # -- Optional client scope for MCP access; adds the audience below.
+    scope: "prompt:read"
+    # -- gomcp's AUDIENCE.
+    audience: prompt-gallery-api
+  # -- Dynamic Client Registration (anonymous) for MCP clients.
+  dcr:
+    enabled: true
+    # -- Hosts allowed in redirect URIs of registered clients.
+    trustedHosts:
+      - localhost
+      - 127.0.0.1
+      - claude.ai
+      - claude.com
+    # -- Client scopes a registered client may get.
+    allowedClientScopes:
+      - "prompt:read"
+      - organization
+      - openid
+      - profile
+      - email
+      - basic
+      - acr
+      - roles
+      - web-origins
+    maxClients: 200
+  # -- Merged into the generated realm (escape hatch).
+  extra: {}
+
+# -- Local-only test fixtures (interfaces.md "Identity"); never in production.
+local:
+  enabled: false
+  # -- Public test client with direct access grants, for automated checks.
+  testClient: potj-mcp-test
+  # -- Test users; organization is a municipality slug.
+  users:
+    - username: alice@leiden.test
+      firstName: Alice
+      lastName: Leiden
+      password: test
+      organization: leiden
+    - username: bob@utrecht.test
+      firstName: Bob
+      lastName: Utrecht
+      password: test
+      organization: utrecht
+
+# -- The municipality list (environments/<env>/municipalities.yaml, passed
+# to both releases). Each becomes a Keycloak organization (alias = slug).
+municipalities: []
+
+configCli:
+  enabled: true
+  image:
+    repository: docker.io/adorsys/keycloak-config-cli
+    # Built for Keycloak 26.8.1; compatible with the 26.8.x admin API.
+    tag: 6.6.0-26.8.1
+    pullPolicy: IfNotPresent
+  # -- Keycloak URL used by the Job; default the operator's internal Service.
+  keycloakUrl: ""
+  # -- How long the Job waits for Keycloak to become available.
+  availabilityTimeout: 900s
+  backoffLimit: 3
+  activeDeadlineSeconds: 1800
+  # -- Managed-resource modes (import.managed.*). Organizations must be
+  # no-delete: members join through their IdP and would otherwise be removed.
+  managed:
+    organization: no-delete
+  extraEnv: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 768Mi
+
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]

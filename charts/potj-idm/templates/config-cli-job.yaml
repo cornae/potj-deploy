@@ -1,0 +1,102 @@
+{{- if .Values.configCli.enabled }}
+{{- $fullname := include "potj-idm.fullname" . }}
+{{- $c := .Values.configCli }}
+# Applies the realm (realm.yaml) after every install and upgrade. Waits for
+# Keycloak itself (availability check). Kept until the next run so its logs
+# can be read after a failure.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $fullname }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj-idm.labels" . | nindent 4 }}
+    app.kubernetes.io/component: config-cli
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "10"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: {{ $c.backoffLimit }}
+  activeDeadlineSeconds: {{ $c.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "potj-idm.labels" . | nindent 8 }}
+        app.kubernetes.io/component: config-cli
+      annotations:
+        checksum/realm: {{ include (print $.Template.BasePath "/realm.yaml") . | sha256sum }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: keycloak-config-cli
+          image: "{{ $c.image.repository }}:{{ $c.image.tag }}"
+          imagePullPolicy: {{ $c.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          env:
+            - name: KEYCLOAK_URL
+              value: {{ $c.keycloakUrl | default (printf "http://%s-service.%s.svc:8080" $fullname .Release.Namespace) | quote }}
+            - name: KEYCLOAK_GRANTTYPE
+              value: client_credentials
+            - name: KEYCLOAK_LOGINREALM
+              value: master
+            - name: KEYCLOAK_CLIENTID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "potj-idm.bootstrapServiceSecret" . }}
+                  key: client-id
+            - name: KEYCLOAK_CLIENTSECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "potj-idm.bootstrapServiceSecret" . }}
+                  key: client-secret
+            - name: KEYCLOAK_AVAILABILITYCHECK_ENABLED
+              value: "true"
+            - name: KEYCLOAK_AVAILABILITYCHECK_TIMEOUT
+              value: {{ $c.availabilityTimeout | quote }}
+            - name: IMPORT_FILES_LOCATIONS
+              value: /config/*
+            - name: IMPORT_VARSUBSTITUTION_ENABLED
+              value: "true"
+            {{- range $k, $v := $c.managed }}
+            - name: {{ printf "IMPORT_MANAGED_%s" ($k | upper | replace "-" "") }}
+              value: {{ $v | quote }}
+            {{- end }}
+            - name: POTJ_WEB_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.realm.webClient.secretName }}
+                  key: clientSecret
+            {{- range .Values.municipalities }}
+            {{- if and .idp .idp.clientSecretRef }}
+            - name: {{ include "potj-idm.idpSecretEnv" .slug }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .idp.clientSecretRef.name }}
+                  key: {{ .idp.clientSecretRef.key | default "clientSecret" }}
+            {{- end }}
+            {{- end }}
+            - name: JAVA_OPTS
+              value: "-XX:MaxRAMPercentage=75 -Djava.io.tmpdir=/tmp"
+            {{- with $c.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml $c.resources | nindent 12 }}
+          volumeMounts:
+            - name: realm
+              mountPath: /config
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: realm
+          configMap:
+            name: {{ $fullname }}-realm
+        - name: tmp
+          emptyDir: {}
+{{- end }}

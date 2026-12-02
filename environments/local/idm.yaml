@@ -1,0 +1,29 @@
+# potj-idm on the haven-container k3d cluster.
+domain: potj.localhost
+externalPort: 8443
+
+keycloak:
+  instances: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 640Mi
+    limits:
+      memory: 1Gi
+
+database:
+  mode: cnpg
+  cnpg:
+    instances: 1
+    storage:
+      size: 1Gi
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        memory: 384Mi
+
+# Test client potj-mcp-test and users alice@leiden.test / bob@utrecht.test.
+local:
+  enabled: true

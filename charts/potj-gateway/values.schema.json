@@ -1,0 +1,45 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["domain", "name", "gatewayClassName"],
+  "properties": {
+    "domain": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
+    },
+    "name": {"type": "string", "minLength": 1},
+    "gatewayClassName": {"type": "string", "minLength": 1},
+    "hosts": {
+      "type": "object",
+      "additionalProperties": {"type": "string", "minLength": 1}
+    },
+    "listeners": {
+      "type": "object",
+      "properties": {
+        "httpsPort": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "http": {
+          "type": "object",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "port": {"type": "integer", "minimum": 1, "maximum": 65535}
+          }
+        }
+      }
+    },
+    "redirect": {
+      "type": "object",
+      "properties": {
+        "port": {"type": ["integer", "null"], "minimum": 1, "maximum": 65535}
+      }
+    },
+    "tls": {
+      "type": "object",
+      "properties": {
+        "clusterIssuer": {"type": "string"},
+        "issuer": {"type": "string"},
+        "secretNames": {"type": "object"}
+      }
+    }
+  }
+}

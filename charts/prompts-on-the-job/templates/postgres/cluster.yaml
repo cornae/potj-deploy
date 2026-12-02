@@ -1,0 +1,57 @@
+{{- $pg := .Values.postgresql }}
+{{- if eq $pg.mode "cnpg" }}
+{{- $c := $pg.cnpg }}
+{{- if and .Values.mcp.enabled (eq .Values.mcp.database.target "replica") (lt (int $c.instances) 2) }}
+{{- fail "mcp.database.target=replica needs postgresql.cnpg.instances >= 2 (the -ro Service only has replicas)" }}
+{{- end }}
+# The application database (plan §5.2). Owner potj_admin (migrations),
+# managed roles potj_app (DML) and potj_mcp (read-only). Superuser access
+# only for the db-init Job (pgvector).
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ include "potj.dbCluster" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "database") | nindent 4 }}
+spec:
+  instances: {{ $c.instances }}
+  imageName: {{ $c.imageName }}
+  enableSuperuserAccess: true
+  bootstrap:
+    initdb:
+      database: {{ $pg.database }}
+      owner: {{ $pg.roles.admin }}
+      secret:
+        name: {{ include "potj.roleSecret" (dict "ctx" . "role" "admin") }}
+  managed:
+    roles:
+      {{- range $role := list "app" "mcp" }}
+      - name: {{ index $pg.roles $role }}
+        ensure: present
+        login: true
+        inherit: true
+        connectionLimit: -1
+        passwordSecret:
+          name: {{ include "potj.roleSecret" (dict "ctx" $ "role" $role) }}
+      {{- end }}
+  storage:
+    size: {{ $c.storage.size }}
+    {{- with $c.storage.storageClass }}
+    storageClass: {{ . }}
+    {{- end }}
+  resources:
+    {{- toYaml $c.resources | nindent 4 }}
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: kubernetes.io/hostname
+    podAntiAffinityType: {{ $c.podAntiAffinityType }}
+  {{- with $c.parameters }}
+  postgresql:
+    parameters:
+      {{- toYaml . | nindent 6 }}
+  {{- end }}
+  inheritedMetadata:
+    labels:
+      app.kubernetes.io/part-of: prompts-on-the-job
+{{- end }}

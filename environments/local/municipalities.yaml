@@ -1,0 +1,13 @@
+# Two test municipalities for the local cluster (plan §6.4). Passed to both
+# the idm release (Keycloak organizations) and the app release (hubs).
+# The test users (alice@leiden.test, bob@utrecht.test) live in the realm;
+# no external IdP locally.
+municipalities:
+  - slug: leiden
+    name: Gemeente Leiden
+    active: true
+    emailDomains: [leiden.test]
+  - slug: utrecht
+    name: Gemeente Utrecht
+    active: true
+    emailDomains: [utrecht.test]

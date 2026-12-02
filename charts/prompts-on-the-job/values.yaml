@@ -1,0 +1,351 @@
+# Prompts on the Job: one installation (docs/plan.md §4-§7).
+# Defaults are production-oriented; environments/local/app.yaml holds the
+# local overrides.
+
+nameOverride: ""
+# -- Prefix of all resource names; default the release name.
+fullnameOverride: ""
+
+# -- Base domain: www.<domain> (web + assets) and mcp.<domain> (MCP).
+domain: ""
+
+# -- Public HTTPS port when it is not 443 (local k3d: 8443). Used in the
+# public URLs (CSRF origin, MCP URL).
+externalPort: null
+
+hosts:
+  www: www
+  mcp: mcp
+
+imagePullSecrets: []
+
+image:
+  server:
+    repository: ghcr.io/simplonbv/prompts-on-the-job-server
+  assets:
+    repository: ghcr.io/simplonbv/prompts-on-the-job-assets
+  # -- One tag for server and assets: they come from the same build.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# -----------------------------------------------------------------------------
+# Gateway API (plan §4.6)
+# -----------------------------------------------------------------------------
+gateway:
+  # -- Gateway of the potj-gateway release (same namespace by default).
+  name: potj
+  namespace: ""
+  sectionNames:
+    www: https-www
+    mcp: https-mcp
+
+httpRoutes:
+  www:
+    enabled: true
+    # -- Full parentRefs override, e.g. a platform-provided Gateway.
+    parentRefs: []
+    # -- Extra filters on the "/" rule (ExtensionRef, e.g. rate limiting).
+    filters: []
+    # -- Cache-Control for /assets/ (as in compose.yaml).
+    assetsCacheControl: "public, no-cache, max-age=86400"
+  mcp:
+    enabled: true
+    parentRefs: []
+    filters: []
+
+# -----------------------------------------------------------------------------
+# OIDC (plan §6): the potj realm of the potj-idm release.
+# -----------------------------------------------------------------------------
+oidc:
+  enabled: true
+  # -- Issuer URL; default https://auth.<domain>[:externalPort]/realms/potj.
+  issuer: ""
+  authHost: auth
+  realm: potj
+  clientId: potj-web
+  # -- Secret with the client secret; created by the potj-idm release.
+  clientSecret:
+    secretName: potj-web-oidc
+    key: clientSecret
+
+# -----------------------------------------------------------------------------
+# Secrets (plan §7). With existingSecret, the Secret must hold the keys
+# KIK_SECRET_KEY, KIK_OS_SECRET_KEY, KIK_ADMIN_PASSWORD, KIK_LLM_API_KEY,
+# KIK_EMAIL_PASSWORD. Otherwise the chart creates <fullname>-web and keeps
+# generated values across upgrades.
+# -----------------------------------------------------------------------------
+secrets:
+  existingSecret: ""
+  # -- Django secret key; empty: generated once.
+  secretKey: ""
+  # -- Encrypts stored OIDC credentials: losing it makes them unreadable.
+  # Required unless generateOsSecretKey (local only) or existingSecret.
+  osSecretKey: ""
+  generateOsSecretKey: false
+  # -- First administrator's password; empty: generated once.
+  adminPassword: ""
+  llmApiKey: ""
+  emailPassword: ""
+
+# -----------------------------------------------------------------------------
+# Web: Kik-OS / Prompts (daphne)
+# -----------------------------------------------------------------------------
+web:
+  replicas: 2
+  # -- Non-secret settings, 1:1 the names of prompts-on-the-job/.env.example.
+  # HOST, KIK_DATABASE_*, KIK_REDIS_URL and OIDC_* are set by the chart.
+  config:
+    KIK_INSTALLATION_NAME: Prompts on the job
+    KIK_LANGUAGE: nl
+    KIK_TIME_ZONE: Europe/Amsterdam
+    KIK_SECURE_COOKIES: "1"
+    KIK_ADMIN_EMAIL: admin@example.org
+    KIK_LLM_KIND: openai
+    KIK_LLM_BASE_URL: ""
+    KIK_LLM_MODEL: ""
+    KIK_EMAIL_BACKEND: django.core.mail.backends.console.EmailBackend
+    OIDC_SCOPES: openid email profile organization
+    OIDC_PKCE: "yes"
+  extraEnv: []
+  resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      memory: 1Gi
+  # -- Probes use GET /healthz with Host www.<domain>.
+  probes:
+    startup:
+      failureThreshold: 30
+      periodSeconds: 5
+    readiness:
+      periodSeconds: 10
+    liveness:
+      periodSeconds: 20
+      failureThreshold: 3
+  pdb:
+    enabled: true
+    minAvailable: 1
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 75
+  # -- Merged into the pod securityContext of web and setup. The server
+  # image runs as UID/GID 999; fsGroup makes the media volume writable where
+  # the storage driver honours it.
+  podSecurityContext:
+    fsGroup: 999
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# -- Uploads (KIK_DATA_DIR, media/): a ReadWriteMany volume shared by all
+# web replicas. The stylesheet is baked into the image (/srv/styles).
+persistence:
+  enabled: true
+  existingClaim: ""
+  storageClass: ""
+  accessModes: [ReadWriteMany]
+  size: 10Gi
+  mountPath: /srv/data
+
+# -----------------------------------------------------------------------------
+# Assets: nginx with the collected static files (port 8080)
+# -----------------------------------------------------------------------------
+assets:
+  replicas: 2
+  resources:
+    requests:
+      cpu: 20m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+# -----------------------------------------------------------------------------
+# MCP server (gomcp)
+# -----------------------------------------------------------------------------
+mcp:
+  enabled: true
+  image:
+    repository: ghcr.io/simplonbv/gomcp
+    tag: ""
+    pullPolicy: IfNotPresent
+  # -- Keep at 1: gomcp keeps Streamable HTTP sessions in memory, so more
+  # replicas break sessions until it has session affinity or a stateless
+  # mode (follow-up). Same for autoscaling.
+  replicas: 1
+  audience: prompt-gallery-api
+  database:
+    # -- replica: the CNPG -ro Service / external.replicaHost;
+    # primary: the -rw Service / external.host (plan §5.5).
+    target: replica
+  extraEnv: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+  probes:
+    # gomcp fetches the issuer's JWKS at start: be generous.
+    startup:
+      failureThreshold: 60
+      periodSeconds: 5
+  pdb:
+    enabled: false
+    minAvailable: 1
+  autoscaling:
+    enabled: false
+    minReplicas: 1
+    maxReplicas: 4
+    targetCPUUtilizationPercentage: 75
+
+# -----------------------------------------------------------------------------
+# Valkey: cache and Channels layer, no persistence (plan §4.5)
+# -----------------------------------------------------------------------------
+valkey:
+  image:
+    repository: docker.io/valkey/valkey
+    tag: 9.2.1-alpine3.24
+    pullPolicy: IfNotPresent
+  # -- Secret with key "password"; empty: generated (<fullname>-valkey).
+  existingSecret: ""
+  maxmemory: 200mb
+  maxmemoryPolicy: allkeys-lru
+  resources:
+    requests:
+      cpu: 20m
+      memory: 64Mi
+    limits:
+      memory: 300Mi
+
+# -----------------------------------------------------------------------------
+# PostgreSQL (plan §5)
+# -----------------------------------------------------------------------------
+postgresql:
+  # -- cnpg: CloudNativePG Cluster in this release; external: managed server.
+  mode: cnpg
+  database: potj
+  roles:
+    admin: potj_admin
+    app: potj_app
+    mcp: potj_mcp
+  cnpg:
+    # -- Primary + replicas; replicas back the -ro Service used by MCP.
+    instances: 3
+    # -- "standard" flavour: includes pgvector.
+    imageName: ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie
+    storage:
+      size: 10Gi
+      storageClass: ""
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        memory: 1Gi
+    podAntiAffinityType: preferred
+    parameters: {}
+    # -- libpq sslmode towards the cluster (CNPG serves TLS, own CA).
+    sslmode: require
+  external:
+    # -- Primary (read/write).
+    host: ""
+    # -- Read replica; required when mcp.database.target=replica.
+    replicaHost: ""
+    port: 5432
+    sslmode: verify-full
+    # -- Secret with key ca.crt: the provider's CA (sslrootcert).
+    caSecret: ""
+    # -- Secrets with keys username and password. The MCP password must be
+    # URL-safe (it is put into gomcp's DSN).
+    adminUserSecret: potj-db-admin
+    appUserSecret: potj-db-app
+    mcpUserSecret: potj-db-mcp
+
+# -----------------------------------------------------------------------------
+# Setup (plan §4.3): db-init and setup hook Jobs
+# -----------------------------------------------------------------------------
+setup:
+  # -- Bound by helm --timeout as well.
+  activeDeadlineSeconds: 1800
+  backoffLimit: 2
+  resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      memory: 1Gi
+  dbInit:
+    # -- How long db-init waits for the database and the roles.
+    waitSeconds: 900
+
+# -- The municipality list (environments/<env>/municipalities.yaml, passed
+# to both releases). Becomes the hubs (kik_hubs_sync).
+municipalities: []
+
+# -- Extra CA for outgoing TLS (local: haven-ca). An init container joins
+# the system bundle and this ca.crt; SSL_CERT_FILE and REQUESTS_CA_BUNDLE
+# point to the result in every app container.
+extraCA:
+  secretName: ""
+  key: ca.crt
+
+# Small helper image (CA bundle init container, helm tests).
+utilImage:
+  repository: docker.io/library/alpine
+  tag: "3.24.4"
+  pullPolicy: IfNotPresent
+
+# -----------------------------------------------------------------------------
+# NetworkPolicies (plan §6.2 hardening): default deny for this release's
+# pods plus the flows they need.
+# -----------------------------------------------------------------------------
+networkPolicy:
+  enabled: true
+  # -- Where Gateway traffic comes from (peers for web/assets/mcp ingress).
+  # Default: any namespace. Local: the Traefik pods in namespace haven.
+  gatewayPeers:
+    - namespaceSelector: {}
+  egress:
+    # -- DNS.
+    dns:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: kube-system
+        podSelector:
+          matchLabels:
+            k8s-app: kube-dns
+    # -- Extra egress rules to reach the IdM (auth.<domain>) when it is not
+    # covered by the internet rule (local: the in-cluster Traefik).
+    auth: []
+    # -- Internet egress for web (LLM, mail, IdM) and mcp (IdM).
+    internet:
+      enabled: true
+      cidr: 0.0.0.0/0
+      except:
+        - 10.0.0.0/8
+        - 172.16.0.0/12
+        - 192.168.0.0/16
+      ports: [443, 587]
+    # -- Database peers in external mode; empty: port 5432 to anywhere.
+    database: []
+  # -- Namespace of the CloudNativePG operator (may reach the DB pods).
+  cnpgOperatorNamespace: cnpg-system
+
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+tests:
+  enabled: true

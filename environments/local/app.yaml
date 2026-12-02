@@ -1,0 +1,104 @@
+# prompts-on-the-job on the haven-container k3d cluster. Images are built
+# and imported by scripts/build-images.sh.
+domain: potj.localhost
+externalPort: 8443
+
+image:
+  server:
+    repository: potj/server
+  assets:
+    repository: potj/assets
+  tag: dev
+  pullPolicy: IfNotPresent
+
+secrets:
+  # Local only: generated once and kept. Production sets it explicitly.
+  generateOsSecretKey: true
+
+web:
+  replicas: 1
+  config:
+    KIK_ADMIN_EMAIL: admin@potj.localhost
+  resources:
+    requests:
+      cpu: 100m
+      memory: 384Mi
+    limits:
+      memory: 768Mi
+  pdb:
+    enabled: false
+
+assets:
+  replicas: 1
+  pdb:
+    enabled: false
+
+mcp:
+  image:
+    repository: potj/gomcp
+    tag: dev
+  replicas: 1
+  database:
+    target: replica
+  resources:
+    requests:
+      cpu: 20m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+
+persistence:
+  size: 1Gi
+
+postgresql:
+  mode: cnpg
+  cnpg:
+    # Primary + one replica, so the -ro Service used by MCP has an endpoint.
+    instances: 2
+    storage:
+      size: 2Gi
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 512Mi
+
+setup:
+  resources:
+    requests:
+      cpu: 100m
+      memory: 384Mi
+    limits:
+      memory: 768Mi
+
+# Pods trust haven-ca (copied into the namespace by scripts/dev-up.sh).
+extraCA:
+  secretName: haven-ca
+
+networkPolicy:
+  enabled: true
+  # Gateway traffic comes from Traefik in namespace haven.
+  gatewayPeers:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: haven
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: traefik
+  egress:
+    # auth/www/mcp.potj.localhost resolve to Service traefik-cluster in
+    # haven (CoreDNS rewrite); policies see the Traefik pods' ports.
+    auth:
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: haven
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: traefik
+        ports:
+          - port: 8443
+            protocol: TCP
+          - port: 8000
+            protocol: TCP

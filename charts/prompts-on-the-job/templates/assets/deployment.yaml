@@ -1,0 +1,61 @@
+{{- $fullname := include "potj.fullname" . }}
+{{- $a := .Values.assets }}
+# nginx with the collected static files, unprivileged on 8080 (plan §4.2).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-assets
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "assets") | nindent 4 }}
+spec:
+  replicas: {{ $a.replicas }}
+  selector:
+    matchLabels:
+      {{- include "potj.componentSelector" (dict "ctx" . "component" "assets") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "potj.componentLabels" (dict "ctx" . "component" "assets") | nindent 8 }}
+    spec:
+      {{- include "potj.podCommon" . | nindent 6 }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: assets
+          image: {{ include "potj.assetsImage" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 20
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          resources:
+            {{- toYaml $a.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-assets
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "potj.componentLabels" (dict "ctx" . "component" "assets") | nindent 4 }}
+spec:
+  selector:
+    {{- include "potj.componentSelector" (dict "ctx" . "component" "assets") | nindent 4 }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
