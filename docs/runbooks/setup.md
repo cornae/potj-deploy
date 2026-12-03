@@ -1,0 +1,391 @@
+# Runbook: initial setup on Scaleway
+
+| | |
+| --- | --- |
+| **When** | Once, for an empty Scaleway organisation. Staging is set up again on demand with steps 8–14. |
+| **Who** | Someone who owns the Scaleway organisation and has admin rights on `simplonbv/potj-deploy` |
+| **Duration** | About half a day. Most of it is waiting for DNS, the cluster and the first certificates. |
+| **Impact** | None: nothing runs yet. Step 6 changes the name servers of both domains, which affects anything else they serve today. |
+| **Result** | Production running on `promptsonthejob.nl`, staging ready to create on `promptsonthejob.dev` |
+
+It assumes `promptsonthejob.nl` and `promptsonthejob.dev` are registered at
+another registrar and only their DNS moves to Scaleway. Day-to-day use is
+in [infra/README.md](../../infra/README.md); the design is in
+[docs/scaleway.md](../scaleway.md).
+
+Run every command from the root of the potj-deploy checkout. Each step ends
+with a **Check**; don't go on until it passes.
+
+## 1. Prerequisites
+
+- **Accounts**:
+  - a Scaleway organisation, as its owner (or with IAM rights);
+  - access to the registrar of both domains (name servers, DNSSEC);
+  - admin rights on `simplonbv/potj-deploy`;
+  - an API key for the language model.
+- **Tools**: OpenTofu ≥ 1.11, `kubectl`, `helm`, Docker with buildx (or
+  Colima; only to copy images), `gh`, `jq`, `dig`, and the
+  [Scaleway CLI](https://github.com/scaleway/scaleway-cli) `scw`. On macOS:
+
+  ```sh
+  brew install opentofu kubectl helm gh jq scw
+  ```
+
+## 2. Passphrases
+
+State encryption uses one passphrase per state file family. Make three and
+put them in the team's password manager **before** anything else: a lost
+passphrase makes that state unreadable.
+
+```sh
+openssl rand -base64 32   # bootstrap
+openssl rand -base64 32   # production
+openssl rand -base64 32   # staging
+```
+
+**Check**: all three are in the password manager.
+
+## 3. Organisation API key
+
+In the Scaleway console: **IAM → API keys → Generate API key**, for your own
+user, with *preferred project* left at the default. The organisation ID is
+under **Organization → Settings**.
+
+Credentials come from environment variables only, and region and zone
+only from the `provider "scaleway"` blocks. Don't run `scw init` for this,
+and keep OpenTofu (and `scw`) away from any existing CLI profile:
+
+```sh
+# A file that does not exist: no profile, so no second source for
+# credentials, region or zone.
+export SCW_CONFIG_PATH="$HOME/.config/scw/none.yaml"
+export SCW_ACCESS_KEY=... SCW_SECRET_KEY=...
+export SCW_DEFAULT_ORGANIZATION_ID=...
+```
+
+Don't set `SCW_DEFAULT_REGION` or `SCW_DEFAULT_ZONE` either. When a
+setting comes from more than one source (a `config.yaml` profile,
+environment variables, the provider block), the Scaleway provider warns
+"Multiple variable sources detected" and picks one. With a profile that
+holds another key, that may not be the key you meant. `scw` commands below
+pass `region=nl-ams` themselves.
+
+**Check**: `scw account project list` lists the organisation's default
+project.
+
+You delete this key in step 17; later changes run with the per-environment
+CI keys.
+
+## 4. Check the IAM permission sets
+
+`infra/bootstrap/main.tf` names the permission sets of the four IAM
+applications (`local.applications`). Check that each name exists:
+
+```sh
+scw iam permission-set list -o json | jq -r '.[].name' | sort > /tmp/sets
+for s in AllProductsFullAccess SecretManagerReadOnly SecretManagerSecretAccess \
+         TransactionalEmailEmailApiCreate ContainerRegistryReadOnly; do
+  grep -qx "$s" /tmp/sets && echo "ok      $s" || echo "MISSING $s"
+done
+```
+
+Replace a missing one with the closest name from the list (for SMTP: the
+set that allows sending e-mail through TEM) and commit the change.
+
+**Check**: every line says `ok`.
+
+## 5. Bootstrap
+
+`infra/bootstrap/main.tf` already has the `backend "s3"` block for its
+final home. For this first apply the bucket does not exist yet, so comment
+the block out (keep the text for later in this step):
+
+```sh
+export TF_VAR_state_passphrase='<bootstrap passphrase>'
+tofu -chdir=infra/bootstrap init
+tofu -chdir=infra/bootstrap apply
+```
+
+This creates the projects `potj-production` and `potj-staging`, a state
+bucket in each, and the IAM applications. The ESO, SMTP and registry keys
+go straight into each project's Secret Manager. Then:
+
+```sh
+tofu -chdir=infra/bootstrap output project_ids
+tofu -chdir=infra/bootstrap output -json ci_credentials | jq .
+```
+
+1. Put each project ID into `project_id` in
+   `infra/envs/<env>/platform/terraform.tfvars`, and commit.
+2. Keep the CI credentials for steps 7 and 8.
+3. Move the bootstrap state into the production bucket.
+
+   Object Storage looks buckets up in the **preferred project of the API
+   key**. Your organisation key's preferred project is the default
+   project, so it gets `403 Forbidden` on `potj-production-tfstate`. The
+   backend therefore uses the production CI key (preferred project
+   `potj-production`) through the `AWS_*` variables, while the provider
+   keeps your organisation key in `SCW_*`. Export it **before** restoring
+   the backend block (`tofu output` stops working until the migration):
+
+   ```sh
+   export AWS_ACCESS_KEY_ID=$(tofu -chdir=infra/bootstrap output -json ci_credentials | jq -r .production.access_key)
+   export AWS_SECRET_ACCESS_KEY=$(tofu -chdir=infra/bootstrap output -json ci_credentials | jq -r .production.secret_key)
+   ```
+
+   Then uncomment the `backend "s3"` block and migrate:
+
+   ```sh
+   tofu -chdir=infra/bootstrap init -migrate-state
+   ```
+
+   Delete the local `terraform.tfstate*` files in `infra/bootstrap`. Every
+   later run of `bootstrap` needs the same split: `SCW_*` = organisation
+   key, `AWS_*` = production CI key.
+
+**Check**: `tofu -chdir=infra/bootstrap plan` reads the state from the
+bucket and shows no changes, and `git status` shows no state files.
+
+## 6. Move DNS to Scaleway
+
+Each domain becomes an external zone in **its own** project:
+`promptsonthejob.nl` in `potj-production`, `promptsonthejob.dev` in
+`potj-staging`. OpenTofu writes the records, but it needs the zones to
+exist. For each domain:
+
+1. **Before switching**: if DNSSEC is on at the registrar, turn it off
+   (remove the DS record) and wait for the DS TTL to pass. A DS record that
+   doesn't match Scaleway's keys makes the domain unresolvable.
+2. Anything else the domain serves today (mail, other hosts) has to be
+   recreated in the Scaleway zone first, or it stops working when the name
+   servers change. OpenTofu only manages `www`, `mcp`, `auth`, the apex, a
+   CAA record and the TEM mail records.
+3. In the Scaleway console, switch to the domain's project, open
+   **Domains and DNS → Add external domain**, enter the domain and follow
+   the console's validation step.
+4. At the registrar, set the domain's name servers to the ones the console
+   shows (normally `ns0.dom.scw.cloud` and `ns1.dom.scw.cloud`).
+
+This can take from minutes to a day, depending on the old NS TTLs. Steps
+7–8 can go ahead meanwhile; step 9 needs the zones active.
+
+**Check**: the zone is active in the console, and
+
+```sh
+dig +short NS promptsonthejob.nl
+dig +short NS promptsonthejob.dev
+```
+
+shows Scaleway's name servers.
+
+The zones stay when staging is destroyed: they are not managed by
+OpenTofu. Each external zone costs about €5/month (§13 of the plan).
+
+## 7. GitHub
+
+Create two environments in the repository settings, `production` and
+`staging`, each with these secrets:
+
+| Secret | Value |
+| --- | --- |
+| `SCW_ACCESS_KEY`, `SCW_SECRET_KEY` | The environment's CI key from step 5 |
+| `STATE_PASSPHRASE` | The environment's passphrase from step 2 |
+| `LLM_API_KEY` | The language model key |
+
+Give `production` required reviewers. The apply workflow that uses these is
+a follow-up; until then, apply from a workstation as below, with the same
+values.
+
+**Check**: both environments list four secrets.
+
+## 8. Credentials for the environment
+
+From here on everything runs with the environment's CI key, not your
+organisation key. The other runbooks start from this block too:
+
+```sh
+export SCW_CONFIG_PATH="$HOME/.config/scw/none.yaml"   # see step 3
+unset SCW_DEFAULT_ORGANIZATION_ID
+export SCW_ACCESS_KEY='<production CI access key>' SCW_SECRET_KEY='<…secret key>'
+export AWS_ACCESS_KEY_ID=$SCW_ACCESS_KEY AWS_SECRET_ACCESS_KEY=$SCW_SECRET_KEY
+export TF_VAR_state_passphrase='<production passphrase>'
+export TF_VAR_llm_api_key='<LLM key>'
+env=production   # used as $env in the commands below; the shell expands it, no export needed
+```
+
+**Check**: `scw account project get project-id=<production project ID>`
+answers with `potj-production`.
+
+## 9. Platform
+
+```sh
+tofu -chdir=infra/envs/$env/platform init
+tofu -chdir=infra/envs/$env/platform apply
+```
+
+Expect 15–25 minutes (cluster, node pools, database). Then get a
+kubeconfig for yourself:
+
+```sh
+tofu -chdir=infra/envs/$env/platform output -raw kubeconfig_file > ~/.kube/potj-$env
+chmod 600 ~/.kube/potj-$env
+export KUBECONFIG=~/.kube/potj-$env
+```
+
+**Check**:
+
+```sh
+kubectl get nodes -L topology.kubernetes.io/zone   # Ready, one per zone
+dig +short www.promptsonthejob.nl                  # the reserved LB IP
+```
+
+The TEM domain needs its DNS records verified by Scaleway before mail
+goes out; check its status in the console (**Transactional Email →
+Domains**). It usually turns valid within an hour; step 14 needs it.
+
+## 10. Spike: check the database assumptions
+
+Before installing anything that depends on them, check the open
+PostgreSQL items from
+[infra/README.md](../../infra/README.md#open-items-phase-1-spikes) with a
+throw-away pod. The secrets come from Secret Manager:
+
+```sh
+secret() { scw secret version access-by-path secret-name="$1" secret-path=/potj revision=latest_enabled raw=true region=nl-ams -o json | jq -r .data | base64 -d; }
+admin=$(secret potj-db-admin)
+host=$(tofu -chdir=infra/envs/$env/platform output -json postgres | jq -r .host)
+
+kubectl run psql-check --rm -it --restart=Never --image=docker.io/library/postgres:17 \
+  --env=PGHOST="$host" --env=PGDATABASE=potj --env=PGSSLMODE=require \
+  --env=PGUSER="$(jq -r .username <<<"$admin")" \
+  --env=PGPASSWORD="$(jq -r .password <<<"$admin")" \
+  -- psql -v ON_ERROR_STOP=0 -c '
+    CREATE EXTENSION IF NOT EXISTS vector;
+    CREATE SCHEMA IF NOT EXISTS spike_check;
+    ALTER DEFAULT PRIVILEGES FOR ROLE potj_admin GRANT SELECT ON TABLES TO potj_mcp;
+    GRANT USAGE ON SCHEMA spike_check TO potj_app, potj_mcp;
+    GRANT CONNECT ON DATABASE potj TO potj_app;
+    DROP SCHEMA spike_check;'
+```
+
+If the `scw secret` command differs in your CLI version, read the secrets
+in the console instead.
+
+**Check**: every statement succeeds except possibly `GRANT CONNECT`.
+**Stop** if another one fails: the chart's `db-init` Job needs a change
+first (plan §5.3).
+
+## 11. Add-ons
+
+Check `acme_email` in `infra/envs/$env/addons/terraform.tfvars`, then:
+
+```sh
+tofu -chdir=infra/envs/$env/addons init
+tofu -chdir=infra/envs/$env/addons apply
+```
+
+**Check**:
+
+```sh
+kubectl get gatewayclass traefik                       # Accepted: True
+kubectl -n traefik get svc traefik                     # EXTERNAL-IP = the reserved IPs
+kubectl get clustersecretstore scaleway                # Ready: True
+kubectl -n keycloak-operator rollout status deploy/keycloak-operator
+kubectl get storageclass sfs-standard
+```
+
+If `tofu apply` fails on the Gateway API CRDs because they already exist
+(installed by Kapsule's Cilium), note the version Kapsule ships and tell
+the team: the `gateway_api` resources then have to go (plan §4.3).
+
+## 12. Images
+
+Put the first release in the environment's registry: follow steps 2–3 of
+the [application upgrade runbook](upgrade-apps.md#2-pick-the-versions),
+which copy the released server, assets and gomcp images from ghcr.io
+(there is no current version to compare with yet). Then set
+`kikos_image_tag` and `mcp_image_tag` in
+`infra/envs/$env/apps/terraform.tfvars` to `$kikos_image_tag` and `$mcp_image_tag`,
+and commit.
+
+**Check**: `docker buildx imagetools inspect` finds all three images in
+the Scaleway registry (upgrade runbook, step 3).
+
+## 13. Application settings
+
+In `environments/$env/app.yaml`, set at least `KIK_LLM_MODEL` (and
+`KIK_LLM_BASE_URL` if the model is not on Scaleway's Generative APIs) and
+the administrator's address `KIK_ADMIN_EMAIL`. Commit.
+
+**Check**: `git diff origin/main -- environments/$env` shows only the
+values you meant to set.
+
+## 14. Apps
+
+```sh
+tofu -chdir=infra/envs/$env/apps init
+tofu -chdir=infra/envs/$env/apps apply
+```
+
+The first apply takes 10–20 minutes: Keycloak starts and the realm is
+imported, then the app's setup Job migrates the database. It ends with the
+rollout check and `helm test`.
+
+**Check**:
+
+```sh
+kubectl -n potj get certificate          # all Ready (Let's Encrypt, HTTP-01)
+curl -sI https://www.promptsonthejob.nl/livez
+curl -s  https://auth.promptsonthejob.nl/realms/potj/.well-known/openid-configuration | jq .issuer
+```
+
+If a certificate stays not ready, `kubectl -n potj describe challenge`
+shows why; usually DNS that has not switched yet (step 6).
+
+## 15. Keycloak administrators
+
+The bootstrap admin is in Secret Manager (`potj-keycloak-bootstrap-admin`).
+Sign in at `https://auth.promptsonthejob.nl/admin/` with it and, as plan
+§6.2 describes:
+
+1. create named administrators in the `master` realm, each with 2FA
+   (OTP or WebAuthn), with the fine-grained permissions of §6.2;
+2. create the break-glass account and store its credentials in the
+   password manager;
+3. delete the bootstrap admin **user** (keep the bootstrap service
+   client: keycloak-config-cli uses it).
+
+**Check**: you can sign in as a named administrator with 2FA, and the
+bootstrap admin user is gone.
+
+## 16. The first municipality
+
+Follow "Onboarding a municipality" in
+[infra/README.md](../../infra/README.md#onboarding-a-municipality). Until a
+municipality is listed, nobody can sign in through OIDC: that is expected.
+
+**Check**: a user of that municipality can sign in at
+`https://www.promptsonthejob.nl/`.
+
+## 17. Clean up
+
+- Delete the organisation API key from step 3.
+- Store the kubeconfig only where it is needed; it is in the platform
+  state as well.
+
+Staging is not set up permanently: when you need it, repeat steps 8–14
+with `env=staging` and the staging credentials, and destroy it afterwards
+([infra/README.md](../../infra/README.md#staging-on-demand)). Its DNS zone
+from step 6 stays.
+
+## Completion checklist
+
+- [ ] Three passphrases in the password manager
+- [ ] Bootstrap state in `potj-production-tfstate`, no local state files
+- [ ] Both DNS zones active at Scaleway
+- [ ] GitHub environments `production` and `staging` with their secrets
+- [ ] Database spike passed (or the `db-init` change is planned)
+- [ ] `https://www.promptsonthejob.nl/` and `auth.` serve valid certificates
+- [ ] Named Keycloak administrators with 2FA; bootstrap admin user deleted
+- [ ] First municipality can sign in
+- [ ] Organisation API key deleted
