@@ -60,10 +60,37 @@ with the tags in `envs/<env>/apps/terraform.tfvars`.
 ```sh
 for stage in platform addons apps; do tofu -chdir=infra/envs/staging/$stage apply; done
 scripts/e2e.sh   # against promptsonthejob.dev
-for stage in apps addons platform; do tofu -chdir=infra/envs/staging/$stage destroy; done
 ```
 
-Staging secrets are generated again on every create.
+To tear it down, destroy the stages in reverse order, with two extra
+steps:
+
+```sh
+export KUBECONFIG=~/.kube/potj-staging
+tofu -chdir=infra/envs/staging/apps destroy
+# The uploads claim is kept on uninstall (helm.sh/resource-policy: keep)
+# and Loki's StatefulSet claim outlives its release; Kapsule does not
+# delete volumes with the cluster. Deleting the claims deletes them.
+kubectl -n potj delete pvc potj-media
+tofu -chdir=infra/envs/staging/addons destroy
+kubectl delete pvc --all -A
+tofu -chdir=infra/envs/staging/platform destroy
+```
+
+Kapsule refuses to delete a cluster's last node pool ("a kapsule cluster
+can't have less than 1 nodes"), so the platform destroy stops there.
+Deleting the cluster removes that pool, so drop it from the state and
+destroy again:
+
+```sh
+tofu -chdir=infra/envs/staging/platform state rm 'module.platform.module.kapsule.scaleway_k8s_pool.zone["nl-ams-3"]'
+tofu -chdir=infra/envs/staging/platform destroy
+rm ~/.kube/potj-staging
+```
+
+Use the pool the error names. Afterwards only the three secrets from
+bootstrap stay in the project (`eso-credentials`, `registry-pull`,
+`smtp-credentials`). Staging secrets are generated again on every create.
 
 ## Onboarding a municipality
 
@@ -88,15 +115,20 @@ then apply `apps` again.
 
 ## Open items (phase 1 spikes)
 
-- PostgreSQL: the chart's `db-init` runs `GRANT CONNECT`, which Scaleway
-  does not allow on console-managed databases; CONNECT already comes from
-  the `readwrite`/`readonly` privileges set here. Check whether `db-init`
-  fails, and whether `potj_admin` may `CREATE EXTENSION vector`, `CREATE
-  SCHEMA` and `ALTER DEFAULT PRIVILEGES`.
-- `sslmode=verify-full` against the private IP (certificate names), and
-  Keycloak with `sslmode=require` until its JDBC URL gets the CA.
-- File Storage on `BASIC3-X` nodes without a POP2 pool.
-- Gateway API CRDs: whether Kapsule's Cilium already installs them.
-- The ESO Scaleway provider (alpha) with `name:` keys and JSON properties.
+Settled on staging (2026-12-04):
+
+- PostgreSQL: `potj_admin` may `CREATE EXTENSION vector`, `CREATE
+  SCHEMA` and `ALTER DEFAULT PRIVILEGES`; the chart's `GRANT CONNECT` only
+  warns. `db-init` and the migrations run.
+- `sslmode=verify-full` against the private IP works for the app.
+- File Storage works on `BASIC3-X` nodes with one `POP2` pool. It ignores
+  `fsGroup` on ReadWriteMany volumes; the apps stage hands the uploads
+  volume to UID 999 (`stacks/apps/media-permissions.sh`).
+- Gateway API CRDs install without conflicting with Kapsule's Cilium.
+- The ESO Scaleway provider (alpha) syncs all secrets.
+
+Still open:
+
+- Keycloak with `sslmode=require` until its JDBC URL gets the CA.
 - Client IP behind the load balancer (PROXY protocol) for Keycloak's
   brute-force detection.
