@@ -497,7 +497,7 @@ Decided 2026-12-03:
 | 2 | RPO | 24 hours (Scaleway's daily backups) is acceptable |
 | 3 | Data location | TEM (fr-par) for mail and Generative APIs (Paris) for the LLM are acceptable |
 | 4 | Valkey | In the cluster, not Scaleway Managed Redis (§6) |
-| 5 | Profile | MVP profile for the next seven months, staging on demand (§13) |
+| 5 | Profile | MVP profile for the next seven months; staging kept running on one node (§13.2) |
 | 6 | Registrar | Both domains stay at their registrar; their DNS moves to Scaleway as external zones ([the setup runbook](runbooks/setup.md) step 6) |
 
 Still open:
@@ -541,7 +541,7 @@ What the MVP profile gives up, compared with §4–§6:
 
 | Reduction | Saves | Consequence |
 | --- | ---: | --- |
-| No permanent staging | ~260 | Releases are tested locally (k3d, CI) and in on-demand staging (§13.2) |
+| Staging on one node, not a copy of production | ~100 | Staging has one zone; releases are tested locally (k3d, CI) and on staging (§13.2) |
 | Mutualized control plane | 80 | No SLA, no audit logs; the Kubernetes API can be briefly unavailable (running workloads are not affected) |
 | PostgreSQL standalone `DB-PLAY2-NANO` instead of HA `DB-PRO2-XXS` | 90–125 | A node failure or maintenance means downtime until Scaleway restores the instance; the 24-hour RPO stays as decided |
 | No read replica | 77 | MCP reads from the primary; fine at MVP load |
@@ -555,14 +555,64 @@ Further optional cuts if needed:
 
 - **`DB-PLAY2-PICO`** (−14): 1 vCPU; only if load tests show NANO idles.
 
-### 13.2 Staging on demand
+### 13.2 Staging on one node
 
-`envs/staging` stays in the repository but is not kept running. Before a
-risky change (a Kubernetes minor upgrade, a large migration, the first
-production install) CI runs `tofu apply` for staging with the MVP profile,
-runs `e2e.sh`, and `tofu destroy` afterwards. The MVP profile costs about
-€0.28 an hour, so a day of testing is under €10. Everything is rebuilt,
-generated secrets included.
+Staging runs all the time, on a single `BASIC3-X2C-8G` node in `nl-ams-1`
+(`zones = ["nl-ams-1"]`), so a test needs no create. All of staging
+requests about 1 vCPU and 2.3 GiB, which one node (1.8 vCPU, 6.2 GiB
+allocatable) carries. File Storage works on it without a POP2 pool.
+`nl-ams-1` is also the zone of the load balancer (`lb_zone`) and of the
+database (Scaleway places it; the provider has no zone setting), so all of
+staging is in one zone. BASIC3 is in low stock there; if a node can't be
+had, use a `POP2-2C-8G` (`node_type_overrides`, ≈ €10 a month more).
+
+| Item | €/month |
+| --- | ---: |
+| 1 × `BASIC3-X2C-8G` + root volume | 45.1 |
+| Load balancer LB-S + IPv4 | 20.4 |
+| PostgreSQL `DB-PLAY2-NANO` + 20 GB | ≈ 34.5 |
+| File Storage 25 GB | 4.0 |
+| Registry, secrets, state, DNS zone | ≈ 7 |
+| **Total** | **≈ 111** |
+
+Considered (December 2026), with what staging costs while idle and how long
+until it is ready for a test:
+
+| Option | €/month idle | Ready in |
+| --- | ---: | --- |
+| Destroy everything, create for a test (until December 2026) | ≈ 6 | 30–45 min, more when a new cluster's API is slow |
+| **One node, always on** (chosen) | ≈ 111 | 0 |
+| One node, parked: apps scaled to 0, LB removed | ≈ 91–94 | ≈ 5 min |
+| One node, deep park: also the database deleted | ≈ 57–60 | ≈ 15–20 min, fresh data |
+| Database in the cluster (CloudNativePG) instead of managed | ≈ 78 running | 0 |
+
+Managed PostgreSQL and the load balancer cannot be paused, and a Kapsule
+cluster keeps at least one node, so parking saves little on top of one
+node. An in-cluster database would stop staging testing what production
+depends on (database rights, `verify-full`, the private network). Parking
+can still be added later on top of the single node if the budget needs it.
+
+A full rebuild (destroy and create) remains possible; see infra/README.md
+"Staging".
+
+#### arm64 nodes (tested December 2026: no saving)
+
+The cheapest arm64 type, `BASIC2-A2C-8G` (€25.19 a month against €43.23
+for `BASIC3-X2C-8G`), would save ≈ €18 a node. All of production could
+use it only in a region with it in two or three zones: `fr-par` has it in
+two zones, which would save ≈ €82 a month for production and staging
+together. `nl-ams` offers it only in `nl-ams-1`.
+
+A test pool on staging showed that Kapsule runs `BASIC2-A` nodes, but
+**File Storage does not**: Scaleway's driver (`filestorage-csi-node`)
+runs only on a fixed list of node types, which has `BASIC3-X`, `POP2` and
+`STANDARD2-A` but no `BASIC2-A`. The uploads volume can't be mounted
+there. The qualified arm64 type, `STANDARD2-A2C-8G`, costs €42.78, the
+same as `BASIC3-X2C-8G`. A mixed cluster (uploads on qualified nodes, the
+rest on `BASIC2-A`) would save one node at most (≈ €18) for multi-arch
+images and two architectures in one cluster. So: amd64, in `nl-ams`.
+Reconsider if `BASIC2-A` gets File Storage support (the driver's node
+affinity in `kube-system`).
 
 ### 13.3 After the MVP (full profile)
 
@@ -572,10 +622,9 @@ generated secrets included.
 | Read replica for MCP | +77 |
 | Dedicated control plane `kapsule-dedicated-4` | +80 |
 | `POP2-2C-8G` nodes | +31 |
-| Permanent lean staging | +260 |
 
 Production on the full profile (with Valkey in the cluster) is
-≈ €490–530; with permanent staging ≈ €715–755.
+≈ €490–530; staging on one node adds ≈ €111 (§13.2).
 
 Notes:
 
